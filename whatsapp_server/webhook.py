@@ -1,8 +1,12 @@
-"""FastAPI app + /webhook route — receives events from the whatsapp-web.js
-bridge (whatsapp_bridge/server.js), not Evolution API.
+"""FastAPI app + /webhook route: receives events from the whatsapp-web.js
+bridge (whatsapp_bridge/server.js). Experimental, and off unless WHATSAPP_ENABLED=true.
 
-Document/image attachments, from anyone: ingested into the RAG
-store (tools/documents.py) so their contents become searchable.
+Who gets what (whatsapp_server/access.py):
+- You (JARVIS_OWNER_NUMBER): the agent with your permissions. Documents and images
+  you send are indexed (tools/documents.py) so their contents become searchable.
+- People you listed, or everyone if you chose that: the agent with a handful of
+  public, read-only tools. Their files are not stored.
+- Anyone else: no reply at all.
 
 Smart Replies:
 - If a user sends a text, Jarvis replies with text.
@@ -33,26 +37,34 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
-from config import settings
+from config import DATA_DIR, ensure_data_dir, settings
 from core.agent import agent
-from core.runner import ask_jarvis
+from core.limits import SlidingWindow
+from core.logs import setup_logging
+from core.redaction import mask_id
+from core.runner import GENERIC_ERROR, ask_jarvis, friendly_error
+from core.sessions import delete_conversation
+from core.turn import Channel, Principal
 from tools.documents import ingest_file
 from voice.stt import transcribe
 from voice.tts import synthesize_speech
+from whatsapp_server.access import Access, access_for
 from whatsapp_server.bridge_client import BridgeError, extract_incoming_message, send_audio, send_text
 from whatsapp_server.security import limiter, verify_webhook_signature
 
-app = FastAPI()
+setup_logging()
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)  # nothing here needs a public API description
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # Same logger uvicorn uses, so these lines look like the rest of the server output.
 logger = logging.getLogger("uvicorn.error")
 
-from pathlib import Path
-
-INTRO = "Hi! I'm Asad's bot."  # first reply to each new sender; set "" to turn off
-_GREETED_FILE = Path(__file__).resolve().parent.parent / "data" / "greeted_senders.json"
+INTRO = f"Hi! I'm {settings.jarvis_owner_name}'s bot."  # first reply to each new contact; set "" to turn off
+_GREETED_FILE = DATA_DIR / "greeted_senders.json"
+MESSAGES_PER_SENDER = 10  # per minute
+FORGET_COMMAND = "/forget"
 _greeted_lock = threading.Lock()
 
 
@@ -69,17 +81,20 @@ def _is_new_sender(sender: str) -> bool:
         return sender not in _load_greeted()
 
 
+def _save_greeted(greeted: set) -> None:
+    ensure_data_dir()
+    tmp = _GREETED_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(greeted)), encoding="utf-8")
+    os.replace(tmp, _GREETED_FILE)
+
+
 def _mark_greeted(sender: str) -> None:
     try:
         with _greeted_lock:
-            greeted = _load_greeted()
-            greeted.add(sender)
-            _GREETED_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = _GREETED_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(sorted(greeted)), encoding="utf-8")
-            os.replace(tmp, _GREETED_FILE)
+            _save_greeted(_load_greeted() | {sender})
     except OSError as exc:
-        logger.warning("Could not remember that %s was greeted: %s", sender, exc)
+        logger.warning("Could not remember that %s was greeted: %s", mask_id(sender), exc)
+
 
 _EXTENSION_FROM_MIMETYPE = {
     "application/pdf": ".pdf",
@@ -90,7 +105,7 @@ _EXTENSION_FROM_MIMETYPE = {
     "text/plain": ".txt",
 }
 
-_APOLOGY = "Sorry — something went wrong on my side, so I couldn't answer that. Please try again in a moment."
+_APOLOGY = GENERIC_ERROR
 _NO_REPLY = "I couldn't come up with a reply to that — could you rephrase it?"
 _VOICE_FAILED = "Received a voice note but couldn't transcribe it."
 _MEDIA_PROBLEMS = {
@@ -98,6 +113,9 @@ _MEDIA_PROBLEMS = {
     "download_failed": "WhatsApp wouldn't let me download that — could you send it again?",
     "invalid_media": "That attachment arrived damaged — could you send it again?",
 }
+
+
+_sender_window = SlidingWindow(seconds=60)
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +145,7 @@ def _try_send_text(sender: str, text: str) -> None:
     try:
         send_text(sender, text)
     except Exception as exc:  # noqa: BLE001 — see module docstring
-        _log_error(f"Could not message {sender}", exc)
+        _log_error(f"Could not message {mask_id(sender)}", exc)
 
 
 def _deliver_reply(sender: str, reply: str, as_voice: bool) -> None:
@@ -149,10 +167,15 @@ def _deliver_reply(sender: str, reply: str, as_voice: bool) -> None:
 
 def _handle_smart_conversation(sender: str, text: str, is_voice: bool) -> None:
     """Generates a reply and sends as Audio if input was Audio, otherwise Text."""
+    is_owner = access_for(sender) is Access.OWNER
     try:
         with _lock_for(sender):
-            reply = ask_jarvis(agent, text, thread_id=f"whatsapp-{sender}") or _NO_REPLY
-            first_time = bool(INTRO) and _is_new_sender(sender)
+            if text.strip().lower() == FORGET_COMMAND:
+                _forget(sender)
+                return
+            principal = Principal.OWNER if is_owner else Principal.CONTACT
+            reply = ask_jarvis(agent, text, f"whatsapp-{sender}", principal=principal, channel=Channel.WHATSAPP) or _NO_REPLY
+            first_time = bool(INTRO) and not is_owner and _is_new_sender(sender)
             if first_time:
                 reply = f"{INTRO}\n\n{reply}"
             _deliver_reply(sender, reply, as_voice=is_voice)
@@ -161,10 +184,20 @@ def _handle_smart_conversation(sender: str, text: str, is_voice: bool) -> None:
     except BridgeError as exc:
         # The reply exists but WhatsApp wouldn't take it. The same channel is broken, so there
         # is nobody to apologise to — log why (the message says what to do) and move on.
-        _log_error(f"Could not deliver Jarvis's reply to {sender}", exc)
+        _log_error(f"Could not deliver Jarvis's reply to {mask_id(sender)}", exc)
     except Exception as exc:  # noqa: BLE001 — LLM outage, quota, tool crash ...
-        _log_error(f"Jarvis could not answer {sender}", exc)
-        _try_send_text(sender, _APOLOGY)
+        _log_error(f"Jarvis could not answer {mask_id(sender)}", exc)
+        _try_send_text(sender, friendly_error(exc) if is_owner else _APOLOGY)
+
+
+def _forget(sender: str) -> None:
+    """Anyone can erase their own conversation by sending /forget."""
+    delete_conversation(f"whatsapp-{sender}")
+    with _greeted_lock:
+        greeted = _load_greeted()
+        if sender in greeted:
+            _save_greeted(greeted - {sender})
+    send_text(sender, "Done. I deleted our conversation.")
 
 
 def _handle_voice_note(sender: str, message: dict) -> None:
@@ -176,7 +209,7 @@ def _handle_voice_note(sender: str, message: dict) -> None:
     try:
         transcript = transcribe(audio)
     except Exception as exc:  # noqa: BLE001 — Deepgram error, bad audio, silence ...
-        _log_error(f"Could not transcribe a voice note from {sender}", exc)
+        _log_error(f"Could not transcribe a voice note from {mask_id(sender)}", exc)
         transcript = ""
     if not transcript.strip():
         _try_send_text(sender, _VOICE_FAILED)
@@ -219,7 +252,7 @@ def _handle_document_or_image(sender: str, message: dict) -> None:
     except ValueError as exc:  # ingest_file's own "unsupported type / can't read" messages are user-facing
         reply = str(exc)
     except Exception as exc:  # noqa: BLE001 — OCR not installed, embedding API down, corrupt file ...
-        _log_error(f"Could not ingest {name} from {sender}", exc)
+        _log_error(f"Could not ingest an attachment from {mask_id(sender)}", exc)
         reply = f"Sorry, I couldn't process {name}. Please try again later."
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -243,12 +276,24 @@ async def webhook(
         message = extract_incoming_message(json.loads(body))
     except ValueError as exc:  # includes json.JSONDecodeError
         logger.warning("Rejected a malformed webhook payload: %s", exc)
-        raise HTTPException(status_code=400, detail="Malformed webhook payload")
+        raise HTTPException(status_code=400, detail="Malformed webhook payload") from None
 
     if message["from_me"]:
         return {"status": "ignored"}
 
     sender = message["sender"]
+    access = access_for(sender)
+    if access is Access.NONE:
+        logger.info("Ignored a message from %s, who is not on the allow list", mask_id(sender))
+        return {"status": "ignored"}
+    if not _sender_window.allow(sender, MESSAGES_PER_SENDER):
+        logger.warning("Ignored a message from %s: too many in one minute", mask_id(sender))
+        return {"status": "ignored"}
+
+    # Only your own files go into your search index: anyone else could plant text in it.
+    if message["type"] in ("document", "image") and access is not Access.OWNER:
+        background_tasks.add_task(_try_send_text, sender, "Sorry, I can't take files. Please send your message as text.")
+        return {"status": "ok"}
 
     # Handle Documents and Images
     if message["type"] in ("document", "image"):

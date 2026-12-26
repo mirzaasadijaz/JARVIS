@@ -19,16 +19,21 @@ actually-checked API, but expect to tune WAKE_THRESHOLD (wake_word.py)
 and SILENCE_FRAMES_TO_END_UTTERANCE below against your own setup.
 """
 
+import logging
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import sounddevice as sd
 
+from config import settings
 from core.agent import agent
+from core.approval import ask_in_popup
 from core.pin_lock import prompt_for_pin
-from core.runner import ask_jarvis
+from core.runner import ask_jarvis, friendly_error
+from core.turn import Channel, Principal
 from voice.audio_utils import frames_to_wav_bytes, play_pcm
 from voice.stt import transcribe
 from voice.tts import SAMPLE_RATE as TTS_SAMPLE_RATE
@@ -41,6 +46,17 @@ from voice.wake_word import detect_wake_word
 SILENCE_FRAMES_TO_END_UTTERANCE = 20  # tune against your mic/room
 EXIT_PHRASE = "bye jarvis"
 THREAD_ID = "voice-loop"
+MAX_UTTERANCE_SECONDS = 60
+MAX_PIN_ATTEMPTS = 5
+PIN_LOCKOUT_SECONDS = 300
+
+logger = logging.getLogger("voice")
+
+
+def _show(line: str) -> None:
+    """Prints the conversation in a terminal, but keeps it out of service logs."""
+    if sys.stdout.isatty():
+        print(line)
 
 
 def _wait_for_wake_word() -> None:
@@ -76,45 +92,51 @@ def _handle_utterance(frames, mic_sample_rate: int) -> bool:
     try:
         text = transcribe(frames_to_wav_bytes(frames, mic_sample_rate))
     except Exception as exc:  # noqa: BLE001
-        print(f"[voice] couldn't transcribe that: {type(exc).__name__}: {exc}")
+        logger.error("Could not transcribe that: %s: %s", type(exc).__name__, exc)
         return True
     if not text.strip():
         return True
 
-    print(f"You: {text}")
+    _show(f"You: {text}")
     if EXIT_PHRASE in text.lower():
         try:
             _speak("Goodbye.")
         except Exception as exc:  # noqa: BLE001 — still exit even if the goodbye can't be spoken
-            print(f"[voice] couldn't speak the goodbye: {type(exc).__name__}: {exc}")
+            logger.error("Could not speak the goodbye: %s: %s", type(exc).__name__, exc)
         return False
 
     try:
-        # ask_jarvis returns plain text, declines (instead of hanging on) actions that need
-        # approval, and never hands back a list of content blocks. See core/runner.py.
-        reply = ask_jarvis(agent, text, THREAD_ID) or "I don't have a reply for that."
-        print(f"Jarvis: {reply}")
+        # Sensitive actions open a window on this computer that has to be clicked. See core/approval.py.
+        reply = ask_jarvis(
+            agent, text, THREAD_ID, principal=Principal.OWNER, channel=Channel.VOICE, on_interrupt=ask_in_popup
+        ) or "I don't have a reply for that."
+        _show(f"Jarvis: {reply}")
         _speak(reply)
     except Exception as exc:  # noqa: BLE001
-        print(f"[voice] that turn failed: {type(exc).__name__}: {exc}")
+        logger.error("That turn failed: %s: %s", type(exc).__name__, exc)
         try:
-            _speak("Sorry, something went wrong. Please try again.")
+            _speak(friendly_error(exc))
         except Exception:  # noqa: BLE001 — speech itself is what's broken; nothing more to do
             pass
     return True
 
 
 def _run_active_session() -> bool:
-    """Runs the normal listen -> transcribe -> agent -> speak loop until
-    "bye jarvis" is heard. Returns False (signals the whole program
-    should exit) when that happens."""
+    """Runs the normal listen -> transcribe -> agent -> speak loop. Returns
+    False when "bye jarvis" is heard (the whole program should exit), or True
+    after a long silence, which locks Jarvis again until the PIN is entered."""
     vad = VoiceActivityDetector()
     print("Unlocked. Jarvis is listening.")
-    play_pcm(synthesize_speech("I'm listening."), TTS_SAMPLE_RATE)
+    try:
+        _speak("I'm listening.")
+    except Exception as exc:  # noqa: BLE001 - not being able to speak must not end the program
+        logger.error("Could not speak: %s: %s", type(exc).__name__, exc)
 
     utterance_frames: list[int] = []
     silence_run = 0
     in_utterance = False
+    last_activity = time.monotonic()
+    max_samples = MAX_UTTERANCE_SECONDS * vad.sample_rate
 
     stream = sd.InputStream(
         samplerate=vad.sample_rate, channels=1, dtype="int16", blocksize=vad.frame_length
@@ -133,13 +155,19 @@ def _run_active_session() -> bool:
             elif in_utterance:
                 silence_run += 1
                 utterance_frames.extend(frame)
-                if silence_run >= SILENCE_FRAMES_TO_END_UTTERANCE:
-                    keep_going = _handle_utterance(utterance_frames, vad.sample_rate)
-                    if not keep_going:
-                        return False
-                    utterance_frames = []
-                    in_utterance = False
-                    silence_run = 0
+            elif time.monotonic() - last_activity > settings.voice_idle_lock_seconds:
+                print("Locked after a long silence.")
+                return True
+
+            # Background noise can look like endless speech, so an utterance also ends at a maximum length.
+            if in_utterance and (silence_run >= SILENCE_FRAMES_TO_END_UTTERANCE or len(utterance_frames) >= max_samples):
+                keep_going = _handle_utterance(utterance_frames, vad.sample_rate)
+                if not keep_going:
+                    return False
+                utterance_frames = []
+                in_utterance = False
+                silence_run = 0
+                last_activity = time.monotonic()
     finally:
         stream.stop()
         stream.close()
@@ -147,12 +175,19 @@ def _run_active_session() -> bool:
 
 
 def run() -> None:
+    wrong_pins = 0
     while True:
         _wait_for_wake_word()
 
         if not prompt_for_pin():
+            wrong_pins += 1
             print("Incorrect PIN.")
+            if wrong_pins >= MAX_PIN_ATTEMPTS:
+                print(f"Too many attempts. Locked for {PIN_LOCKOUT_SECONDS // 60} minutes.")
+                time.sleep(PIN_LOCKOUT_SECONDS)
+                wrong_pins = 0
             continue
+        wrong_pins = 0
 
         keep_running = _run_active_session()
         if not keep_running:

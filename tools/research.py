@@ -31,8 +31,9 @@ def web_search(query: str, num_results: int = 5) -> str:
 
     Args:
         query: What to search for
-        num_results: How many results to return (default 5)
+        num_results: How many results to return (1-10, default 5)
     """
+    num_results = max(1, min(num_results, 10))
     settings.require("serpapi_api_key")
     response = requests.get(
         "https://serpapi.com/search",

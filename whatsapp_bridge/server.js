@@ -1,4 +1,8 @@
 /**
+ * EXPERIMENTAL AND UNOFFICIAL. whatsapp-web.js automates WhatsApp Web and is not
+ * supported by WhatsApp. Using it can get an account restricted. Use a number you
+ * can afford to lose, and never use this for bulk or unsolicited messages.
+ *
  * WhatsApp bridge — connects to your real WhatsApp account via
  * whatsapp-web.js (no Docker, no database, no Redis) and forwards
  * incoming messages to Jarvis's webhook, plus exposes a small REST API
@@ -20,10 +24,11 @@ const { BridgeError, sendWithFallback, toBridgeError } = require("./sender");
 const JARVIS_WEBHOOK_URL = process.env.JARVIS_WEBHOOK_URL || "http://localhost:8000/webhook";
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 const BRIDGE_PORT = process.env.BRIDGE_PORT || 3001;
-// Optional. Unset = listen on all interfaces (the previous behaviour, needed if Jarvis runs in Docker).
-// If everything runs on this one machine, set BRIDGE_HOST=127.0.0.1 so other devices on your network
-// can't reach the (unauthenticated) send endpoints.
-const BRIDGE_HOST = process.env.BRIDGE_HOST;
+// Only this computer can reach the bridge unless you set BRIDGE_HOST (for example 0.0.0.0 when Jarvis
+// runs in Docker). Send requests must be signed with WEBHOOK_SECRET either way.
+const BRIDGE_HOST = process.env.BRIDGE_HOST || "127.0.0.1";
+// Prints full chat ids for incoming messages, to find your own hidden "@lid" id once.
+const SHOW_CHAT_IDS = process.env.SHOW_CHAT_IDS === "true";
 const MAX_MEDIA_BYTES = (Number(process.env.MAX_MEDIA_MB) || 25) * 1024 * 1024;
 
 if (!WEBHOOK_SECRET) {
@@ -110,6 +115,14 @@ async function forwardToJarvis(payload) {
   });
 }
 
+// Logs keep the last 4 digits: enough to tell people apart.
+const mask = (text) => String(text).replace(/\d{3,}(?=\d{4}(?!\d))/g, "***");
+const log = {
+  info: (line) => console.log(mask(line)),
+  warn: (line) => console.warn(mask(line)),
+  error: (line) => console.error(mask(line)),
+};
+
 const recentIds = new Set();
 function alreadyHandled(msg) {
   const id = msg.id && msg.id._serialized;
@@ -139,7 +152,7 @@ async function handleIncoming(msg) {
       return; // stickers, videos, locations, reactions, system notices… nothing Jarvis can act on
     }
 
-    console.log(`[in] ${payload.type} from ${msg.from}`);
+    console.log(`[in] ${payload.type} from ${SHOW_CHAT_IDS ? msg.from : mask(msg.from)}`);
     await forwardToJarvis(payload);
   } catch (err) {
     const reason = err.code === "ECONNREFUSED" ? `Jarvis isn't running at ${JARVIS_WEBHOOK_URL}` : String(err.message).split("\n")[0];
@@ -154,7 +167,33 @@ client.on("message", handleIncoming);
 // ---------------------------------------------------------------------------------------------
 
 const app = express();
-app.use(express.json({ limit: "50mb" }));
+app.disable("x-powered-by");
+app.use(
+  express.json({
+    limit: "50mb",
+    verify: (req, res, buf) => {
+      req.rawBody = buf; // the signature covers the exact bytes that were sent
+    },
+  })
+);
+
+function requireSignature(req, res, next) {
+  const expected = Buffer.from("sha256=" + crypto.createHmac("sha256", WEBHOOK_SECRET).update(req.rawBody || "").digest("hex"));
+  const provided = Buffer.from(String(req.headers["x-jarvis-signature"] || ""));
+  if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+    return res.status(401).json({ error: "Missing or wrong signature. WEBHOOK_SECRET must be the same in .env and in the bridge's environment.", code: "bad_signature" });
+  }
+  next();
+}
+
+// One person at a time: no groups, broadcast lists, channels or statuses.
+function requirePerson(req, res, next) {
+  const to = String((req.body || {}).to || "").trim();
+  if (to.includes("@") && !PRIVATE_CHAT.test(to)) {
+    return res.status(400).json({ error: "Only one-to-one chats are supported.", code: "bad_request" });
+  }
+  next();
+}
 
 function requireReady(req, res, next) {
   if (!isReady) {
@@ -172,28 +211,28 @@ async function respond(res, label, job) {
     res.json({ status: "sent", to: sent.to, via: sent.via });
   } catch (err) {
     const e = err instanceof BridgeError ? err : toBridgeError(err);
-    console.error(`[out] ${label} failed (${e.status} ${e.code}): ${e.message}`);
+    log.error(`[out] ${label} failed (${e.status} ${e.code}): ${e.message}`);
     res.status(e.status).json({ error: e.message, code: e.code });
   }
 }
 
 app.get("/health", (req, res) => res.json({ ready: isReady }));
 
-app.post("/send-text", requireReady, (req, res) => {
+app.post("/send-text", requireSignature, requireReady, requirePerson, (req, res) => {
   const { to, text } = req.body || {};
   if (typeof text !== "string" || !text.trim()) {
     return res.status(400).json({ error: "'text' must be a non-empty string", code: "bad_request" });
   }
-  return respond(res, "send-text", () => sendWithFallback(client, to, text, {}, console));
+  return respond(res, "send-text", () => sendWithFallback(client, to, text, {}, log));
 });
 
-app.post("/send-audio", requireReady, (req, res) => {
+app.post("/send-audio", requireSignature, requireReady, requirePerson, (req, res) => {
   const { to, audio_base64, mimetype } = req.body || {};
   if (typeof audio_base64 !== "string" || !audio_base64) {
     return res.status(400).json({ error: "'audio_base64' must be a non-empty base64 string", code: "bad_request" });
   }
   const media = new MessageMedia(mimetype || "audio/ogg", audio_base64);
-  return respond(res, "send-audio", () => sendWithFallback(client, to, media, { sendAudioAsVoice: true }, console));
+  return respond(res, "send-audio", () => sendWithFallback(client, to, media, { sendAudioAsVoice: true }, log));
 });
 
 // Close Chromium properly on Ctrl+C. Otherwise it can stay running in the background and the next
@@ -215,8 +254,8 @@ function start() {
   });
   process.once("SIGINT", () => shutdown("SIGINT"));
   process.once("SIGTERM", () => shutdown("SIGTERM"));
-  const onListening = () => console.log(`Bridge REST API listening on port ${BRIDGE_PORT}${BRIDGE_HOST ? ` (${BRIDGE_HOST})` : ""}`);
-  return BRIDGE_HOST ? app.listen(BRIDGE_PORT, BRIDGE_HOST, onListening) : app.listen(BRIDGE_PORT, onListening);
+  const onListening = () => console.log(`Bridge REST API listening on port ${BRIDGE_PORT} (${BRIDGE_HOST})`);
+  return app.listen(BRIDGE_PORT, BRIDGE_HOST, onListening);
 }
 
 if (require.main === module) start();

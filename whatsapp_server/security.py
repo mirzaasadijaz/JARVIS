@@ -15,6 +15,19 @@ from config import settings
 
 limiter = Limiter(key_func=get_remote_address)
 
+# The bridge sends attachments of up to MAX_MEDIA_MB (25 by default) as base64, which adds a third.
+MAX_BODY_BYTES = 40 * 1024 * 1024
+
+
+async def _read_limited(request: Request) -> bytes:
+    """Reads the body, giving up as soon as it is too large instead of filling the memory."""
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Payload too large")
+    return bytes(body)
+
 
 async def verify_webhook_signature(request: Request) -> bytes:
     """FastAPI dependency — reject any request missing a valid signature.
@@ -24,8 +37,9 @@ async def verify_webhook_signature(request: Request) -> bytes:
     HMAC-SHA256(body, WEBHOOK_SECRET); WEBHOOK_SECRET must be the same value
     in this project's .env and in the bridge's environment.
     """
-    settings.require("webhook_secret")
-    body = await request.body()
+    if not settings.whatsapp_enabled or not settings.webhook_secret:
+        raise HTTPException(status_code=503, detail="The WhatsApp integration is turned off")
+    body = await _read_limited(request)
     signature_header = request.headers.get("x-webhook-signature", "")
 
     expected = hmac.new(settings.webhook_secret.encode(), body, hashlib.sha256).hexdigest()

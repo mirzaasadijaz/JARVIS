@@ -8,6 +8,7 @@ default). tkinter ships with standard Python on Windows, so this should
 just work without any extra install on your machine.
 """
 
+import hmac
 import tkinter as tk
 
 from config import settings
@@ -21,7 +22,7 @@ def prompt_for_pin() -> bool:
     result = {"correct": False}
 
     def submit() -> None:
-        result["correct"] = entry.get() == settings.jarvis_pin
+        result["correct"] = hmac.compare_digest(entry.get().encode(), settings.jarvis_pin.encode())
         root.destroy()
 
     root = tk.Tk()

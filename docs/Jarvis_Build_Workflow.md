@@ -1,5 +1,7 @@
 # Jarvis — Step-by-Step Build Workflow
 
+> **Historical planning document.** Written before the code. Parts of it, such as Evolution API and speaker verification, were never built, and prices and model names are out of date. For the current state see the [README](../README.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+
 This is the companion to `Jarvis_Tech_Stack_Guide.md`. That file covers the *why* — which library, which API, which one's best. This file is purely the *what, in what order*: every phase, checked off in sequence, so you always know exactly what to build next and how to confirm it worked before moving on.
 
 Each phase only depends on the ones before it — don't skip ahead, especially past Phase 1 and Phase 2, since almost everything later plugs into that core loop.

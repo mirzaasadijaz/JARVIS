@@ -68,8 +68,14 @@ test.after(async () => {
   process.removeAllListeners("SIGTERM");
 });
 
-const post = (path, body) =>
-  fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({
+const sign = (raw, secret = SECRET) => "sha256=" + crypto.createHmac("sha256", secret).update(raw).digest("hex");
+
+const post = (path, body, signature = sign(JSON.stringify(body))) =>
+  fetch(base + path, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(signature ? { "x-jarvis-signature": signature } : {}) },
+    body: JSON.stringify(body),
+  }).then(async (r) => ({
     status: r.status,
     body: await r.json(),
   }));
@@ -125,6 +131,25 @@ test("POST /send-audio sends a voice note and validates input", async () => {
   assert.equal(wa.sent.at(-1).options.sendAudioAsVoice, true);
   assert.equal(wa.sent.at(-1).content.mimetype, "audio/mpeg");
   assert.equal((await post("/send-audio", { to: LID })).status, 400);
+});
+
+test("unsigned or wrongly signed send requests are refused and nothing is sent", async () => {
+  const before = wa.sent.length;
+  const body = { to: LID, text: "forged" };
+  for (const signature of [null, "sha256=", "sha256=é".normalize("NFD").replace(/[^\x00-\x7f]/g, "x"), sign(JSON.stringify(body), "other-secret"), sign('{"to":"x"}')]) {
+    const r = await post("/send-text", body, signature);
+    assert.equal(r.status, 401, String(signature));
+  }
+  assert.equal((await post("/send-audio", { to: LID, audio_base64: "AAAA" }, null)).status, 401);
+  assert.equal(wa.sent.length, before);
+});
+
+test("groups, broadcast lists and channels cannot be messaged", async () => {
+  const before = wa.sent.length;
+  for (const to of ["120363000000@g.us", "status@broadcast", "1203@newsletter"]) {
+    assert.equal((await post("/send-text", { to, text: "hi" })).status, 400, to);
+  }
+  assert.equal(wa.sent.length, before);
 });
 
 test("a dead browser session is a 503, not a crash", async () => {

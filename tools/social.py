@@ -1,9 +1,8 @@
-"""@tool post_to_instagram, post_to_facebook_page — Meta Graph API.
+"""@tool post_to_instagram, post_to_facebook_page: Meta Graph API.
 
-Plain REST calls to Meta's documented endpoints — not verifiable here
-without a real app + page + Instagram Business account, so confirm the
-exact API version (v21.0 below) is still current when you wire this up;
-Meta bumps these periodically.
+Plain REST calls to Meta's documented endpoints. Not tested against a real page or
+account. The API version is META_GRAPH_VERSION in .env; Meta retires each version
+about two years after release (v21.0, the earlier default, ends on 21 January 2027).
 """
 
 import requests
@@ -11,8 +10,7 @@ from langchain_core.tools import tool
 
 from config import settings
 
-GRAPH_API_VERSION = "v21.0"
-BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+BASE_URL = f"https://graph.facebook.com/{settings.meta_graph_version}"
 
 
 @tool
@@ -24,6 +22,8 @@ def post_to_instagram(caption: str, image_url: str) -> str:
         image_url: A publicly reachable URL to the image (Instagram's
             API fetches it directly — it can't be a local file path)
     """
+    if not image_url.startswith("https://"):
+        return "Error: image_url must be a public https:// address."
     settings.require("meta_page_access_token", "instagram_business_account_id")
     token = settings.meta_page_access_token
     ig_id = settings.instagram_business_account_id
@@ -44,7 +44,7 @@ def post_to_instagram(caption: str, image_url: str) -> str:
         timeout=30,
     )
     publish.raise_for_status()
-    return f"Posted to Instagram: {publish.json()}"
+    return f"Posted to Instagram: {publish.json().get('id', 'ok')}"
 
 
 @tool
@@ -63,4 +63,4 @@ def post_to_facebook_page(message: str) -> str:
         timeout=30,
     )
     response.raise_for_status()
-    return f"Posted to Facebook Page: {response.json()}"
+    return f"Posted to Facebook Page: {response.json().get('id', 'ok')}"

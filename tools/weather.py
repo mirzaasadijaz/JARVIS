@@ -8,6 +8,13 @@ from config import settings
 BASE_URL = "https://api.openweathermap.org/data/2.5"
 
 
+def _reason(response) -> str:
+    try:
+        return response.json().get("message", "unknown error")
+    except ValueError:
+        return f"HTTP {response.status_code}"
+
+
 @tool
 def get_weather(location: str) -> str:
     """Get the current weather for a city or location.
@@ -22,7 +29,7 @@ def get_weather(location: str) -> str:
         timeout=10,
     )
     if not response.ok:
-        return f"Couldn't get weather for {location}: {response.json().get('message', response.text)}"
+        return f"Couldn't get weather for {location}: {_reason(response)}"
     data = response.json()
     return (
         f"{location}: {data['weather'][0]['description']}, {data['main']['temp']}°C "
@@ -46,7 +53,7 @@ def get_forecast(location: str, days: int = 3) -> str:
         timeout=10,
     )
     if not response.ok:
-        return f"Couldn't get forecast for {location}: {response.json().get('message', response.text)}"
+        return f"Couldn't get forecast for {location}: {_reason(response)}"
     data = response.json()
     daily = data["list"][::8][:days]
     lines = [f"{d['dt_txt'].split()[0]}: {d['weather'][0]['description']}, {d['main']['temp']}°C" for d in daily]

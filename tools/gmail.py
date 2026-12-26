@@ -5,6 +5,7 @@ run scripts/setup_gmail_oauth.py once to generate the refresh token.
 """
 
 import base64
+import re
 from email.mime.text import MIMEText
 
 from google.oauth2.credentials import Credentials
@@ -14,6 +15,7 @@ from langchain_core.tools import tool
 from config import settings
 
 _service = None
+_ADDRESS = re.compile(r"[^@\s,;<>\"]+@[^@\s,;<>\"]+\.[A-Za-z]{2,}")
 
 
 def _get_service():
@@ -27,19 +29,24 @@ def _get_service():
             client_id=settings.gmail_client_id,
             client_secret=settings.gmail_client_secret,
         )
-        _service = build("gmail", "v1", credentials=creds)
+        _service = build("gmail", "v1", credentials=creds, cache_discovery=False)
     return _service
 
 
 @tool
 def send_email(to: str, subject: str, body: str) -> str:
-    """Send an email.
+    """Send an email to one person.
 
     Args:
-        to: Recipient email address
+        to: One recipient email address
         subject: Email subject line
         body: Plain-text email body
     """
+    to = to.strip()
+    if not _ADDRESS.fullmatch(to):
+        return "Error: 'to' must be exactly one email address."
+    if "\n" in subject or "\r" in subject:
+        return "Error: the subject must be a single line."
     message = MIMEText(body)
     message["to"] = to
     message["subject"] = subject
@@ -55,10 +62,10 @@ def search_inbox(query: str, max_results: int = 5) -> str:
 
     Args:
         query: Gmail search query, e.g. "from:ahmed subject:invoice"
-        max_results: Maximum number of results (default 5)
+        max_results: Maximum number of results (1-20, default 5)
     """
     service = _get_service()
-    results = service.users().messages().list(userId="me", q=query, maxResults=max_results).execute()
+    results = service.users().messages().list(userId="me", q=query, maxResults=max(1, min(max_results, 20))).execute()
     message_ids = results.get("messages", [])
     if not message_ids:
         return "No matching emails found."

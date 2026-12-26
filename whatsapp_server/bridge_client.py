@@ -14,6 +14,9 @@ registered on WhatsApp…") instead of a bare HTTP 500 and a stack trace.
 
 import base64
 import binascii
+import hashlib
+import hmac
+import json
 
 import requests
 
@@ -34,10 +37,14 @@ class BridgeError(RuntimeError):
 
 
 def _post(path: str, payload: dict, timeout: float, what: str) -> dict:
-    settings.require("whatsapp_bridge_url")
+    settings.require("whatsapp_bridge_url", "webhook_secret")
     base = settings.whatsapp_bridge_url.rstrip("/")
+    # Signed with the shared secret: other programs on this machine must not be able to send as you.
+    body = json.dumps(payload).encode()
+    signature = hmac.new(settings.webhook_secret.encode(), body, hashlib.sha256).hexdigest()
+    headers = {"content-type": "application/json", "x-jarvis-signature": f"sha256={signature}"}
     try:
-        response = requests.post(f"{base}{path}", json=payload, timeout=timeout)
+        response = requests.post(f"{base}{path}", data=body, headers=headers, timeout=timeout)
     except requests.exceptions.ConnectionError as exc:
         raise BridgeError(
             f"Can't reach the WhatsApp bridge at {base}. Is it running? (cd whatsapp_bridge && npm start)"

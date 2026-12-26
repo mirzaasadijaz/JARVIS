@@ -1,20 +1,44 @@
-# Example systemd unit for run_server.py — a plain network service, no
-# display needed. Copy to /etc/systemd/system/jarvis-server.service:
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable --now jarvis-server
-# Replace 'asad' below with your actual username/path.
+# Example systemd unit for run_server.py. It runs as its own user, which can
+# only write to the data folder.
+#
+#   sudo useradd --system --home-dir /opt/jarvis --shell /usr/sbin/nologin jarvis
+#   sudo cp -r <this project> /opt/jarvis      # with venv/ created inside it
+#   sudo mkdir -p /opt/jarvis/data && sudo chown -R jarvis: /opt/jarvis/data
+#   sudo chown root:jarvis /opt/jarvis/.env && sudo chmod 640 /opt/jarvis/.env
+#   sudo cp deploy/jarvis-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now jarvis-server
 
 [Unit]
-Description=Jarvis WhatsApp webhook server
-After=network.target
+Description=Jarvis WhatsApp webhook server (experimental)
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple
-User=asad
-WorkingDirectory=/home/asad/jarvis
-ExecStart=/home/asad/jarvis/venv/bin/python run_server.py
+User=jarvis
+WorkingDirectory=/opt/jarvis
+ExecStart=/opt/jarvis/venv/bin/python run_server.py
 Restart=on-failure
 RestartSec=5
+UMask=0077
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/opt/jarvis/data
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

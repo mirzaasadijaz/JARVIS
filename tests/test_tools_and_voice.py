@@ -9,6 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from conftest import ROOT, Stubs
+from core.runner import GENERIC_ERROR
 
 LID = "22952607240241@lid"
 
@@ -83,7 +84,7 @@ def real_documents():
         "openpyxl": types.ModuleType("openpyxl"),
         "pypdf": types.SimpleNamespace(PdfReader=object),
         "docx": types.SimpleNamespace(Document=object),
-        "core.embeddings": types.SimpleNamespace(VoyageEmbeddingFunction=object),
+        "core.embeddings": types.SimpleNamespace(open_collection=lambda name: None),
     }
     saved = {k: sys.modules.get(k) for k in fakes}
     sys.modules.update(fakes)
@@ -180,7 +181,7 @@ def test_voice_turn_survives_an_llm_outage(loop):
     mod, spoken, _ = loop
     Stubs.agent = OneShotAgent(error=RuntimeError("503 overloaded"))
     assert mod._handle_utterance([0] * 10, 16000) is True  # used to propagate and end the whole session
-    assert spoken == [b"Sorry, something went wrong. Please try again."]
+    assert spoken == [GENERIC_ERROR.encode()]
 
 
 def test_voice_turn_survives_tts_and_stt_failures(loop):
@@ -228,7 +229,7 @@ def test_terminal_approver(monkeypatch):
     src = (ROOT / "core" / "agent.py").read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "_ask_in_terminal")
     ns = {}
-    exec(compile(ast.Module([fn], []), "agent.py", "exec"), ns)
+    exec(compile(ast.Module([fn], []), "agent.py", "exec"), ns)  # noqa: S102 - our own source file
     answers = iter(["y", "n"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     decisions = ns["_ask_in_terminal"]([{"name": "send_email", "args": {}}, {"name": "write_file", "args": {}}])
