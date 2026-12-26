@@ -1,3 +1,34 @@
+# Changes
+
+## December 2026: reliability, permissions and documentation
+
+### If you already use JARVIS, do this
+
+1. Compare your `.env` with the new `.env.example`, then run `python run_cli.py status`.
+2. **WhatsApp is now off by default.** Set `WHATSAPP_ENABLED=true` and `JARVIS_OWNER_NUMBER`. Without the second, Jarvis treats nobody as you. Strangers no longer get a reply unless you list them.
+3. **Update the bridge and the server together.** The bridge now requires signed requests and listens on `127.0.0.1`. For Docker, set `BRIDGE_HOST=0.0.0.0`.
+4. **File tools only reach `data/workspace`.** Set `JARVIS_FILE_ROOTS` to allow other folders.
+5. Clicking, typing, pressing keys, the clipboard and opening programs now ask first.
+6. Groq retired the old default model. The new one is `openai/gpt-oss-120b`.
+7. LangSmith tracing is off unless you turn it on.
+8. Email addresses are hidden from the model only while Gmail is not set up, because `send_email` needs them.
+
+`python core/agent.py` still opens the terminal chat, and saved conversations are kept.
+
+### What changed
+
+- **Permissions:** one table for all tools, separate rights for you and for others, approval by terminal or window, extra approval once outside text is involved.
+- **Reliability:** time limits, call limits, repeated-call detection, retries only where they are safe, optional provider fallback, a working daily cost cap. Missing packages switch off a tool group instead of stopping the program.
+- **Tools:** 35 to 39. New: `list_notes`, `delete_note`, `list_documents`, `delete_document`.
+- **Memory:** no duplicate notes or documents, deletion and pruning of conversations.
+- **Fixed from the list in section 5 below:** 1 (access), 2 (email), 3 (server without a display), 4 (screenshot), 5 (browser threads), 7 (cost cap) and 8 (bridge access). Item 6, the voice-note format, is unchanged.
+- **Command line:** `run_cli.py` with chat, status, tools, memory, forget and prune.
+- **Tests and CI:** new tests for permissions, validation, memory, providers and configuration, and a GitHub Actions workflow.
+
+---
+
+*Earlier change log, kept as written:*
+
 # Jarvis — what was wrong, what changed, how it was checked
 
 ## 1. The error you reported

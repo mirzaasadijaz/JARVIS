@@ -1,22 +1,19 @@
-"""RAG over files from WhatsApp and your computer.
+"""Search over your own files.
 
-@tool ingest_local_file, search_documents — plus ingest_file(), the
-plain function whatsapp_server/webhook.py calls when a document/image
-arrives as a WhatsApp attachment.
+@tool ingest_local_file, search_documents, list_documents, delete_document, plus
+ingest_file(), which whatsapp_server/webhook.py calls when you send Jarvis a file.
 
-Extracts text from PDF, DOCX, XLSX, images (OCR via Tesseract), and
-plain text/markdown; splits it into overlapping chunks; embeds and
-stores each chunk in its own ChromaDB collection — separate from
-tools/memory.py's short user-authored notes, since these are longer,
-externally-sourced documents with their own metadata (which file, which
-channel, when).
+Extracts text from PDF, DOCX, XLSX, images (OCR via Tesseract) and plain
+text/markdown, splits it into overlapping chunks, and stores each chunk in its
+own ChromaDB collection, separate from the short notes in tools/memory.py.
+What these files say is treated as untrusted content (core/untrusted.py).
 """
 
+import hashlib
 import os
-import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 
-import chromadb
 import openpyxl
 import pytesseract
 from docx import Document as DocxDocument
@@ -24,12 +21,13 @@ from langchain_core.tools import tool
 from PIL import Image
 from pypdf import PdfReader
 
-from core.embeddings import VoyageEmbeddingFunction
+from core.embeddings import open_collection
+from core.safe_paths import MAX_INGEST_BYTES, check_size, resolve_allowed
 
-_DB_PATH = "data/chroma"
 _COLLECTION_NAME = "documents"
 CHUNK_SIZE = 1000  # characters per chunk
 CHUNK_OVERLAP = 150  # characters shared between consecutive chunks
+MAX_TEXT_CHARS = 1_000_000  # a small file can unpack to an enormous text
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".txt", ".md", ".png", ".jpg", ".jpeg"}
 
@@ -39,10 +37,7 @@ _collection = None
 def _get_collection():
     global _collection
     if _collection is None:
-        client = chromadb.PersistentClient(path=_DB_PATH)
-        _collection = client.get_or_create_collection(
-            name=_COLLECTION_NAME, embedding_function=VoyageEmbeddingFunction()
-        )
+        _collection = open_collection(_COLLECTION_NAME)
     return _collection
 
 
@@ -55,11 +50,12 @@ def _extract_text(path: str) -> str:
         doc = DocxDocument(path)
         return "\n".join(p.text for p in doc.paragraphs)
     if ext == ".xlsx":
-        wb = openpyxl.load_workbook(path, data_only=True)
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
         lines = []
         for sheet in wb.worksheets:
             for row in sheet.iter_rows(values_only=True):
                 lines.append(", ".join(str(c) for c in row if c is not None))
+        wb.close()
         return "\n".join(lines)
     if ext in {".png", ".jpg", ".jpeg"}:
         # OCR only — good for scans/screenshots with clear text. For
@@ -88,29 +84,31 @@ def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OV
     start = 0
     while start < len(text):
         chunks.append(text[start : start + chunk_size])
+        if start + chunk_size >= len(text):
+            break  # the rest would only repeat the end of this chunk
         start += chunk_size - overlap
     return chunks
 
 
 def store_text(text: str, filename: str, source: str) -> int:
-    """Chunks and stores already-extracted text directly — used by
-    ingest_file() after extraction, and by whatsapp_server/webhook.py
-    for voice notes (transcribed text has no file extension to dispatch
-    on, so it skips _extract_text and comes straight here)."""
+    """Chunks and stores already-extracted text. Storing the same file again replaces it."""
+    if len(text) > MAX_TEXT_CHARS:
+        raise ValueError(f"{filename} contains too much text to index (limit {MAX_TEXT_CHARS} characters).")
     chunks = _chunk_text(text)
     if not chunks:
         return 0
-    ids = [str(uuid.uuid4()) for _ in chunks]
+    collection = _get_collection()
+    ids = [hashlib.sha256(f"{source}\0{filename}\0{i}\0{chunk}".encode()).hexdigest() for i, chunk in enumerate(chunks)]
+    now = datetime.now(timezone.utc).isoformat()
     metadatas = [
-        {
-            "source_file": filename,
-            "source": source,
-            "chunk_index": i,
-            "ingested_at": datetime.now().isoformat(),
-        }
-        for i in range(len(chunks))
+        {"source_file": filename, "source": source, "chunk_index": i, "ingested_at": now} for i in range(len(chunks))
     ]
-    _get_collection().add(documents=chunks, ids=ids, metadatas=metadatas)
+    previous = set(collection.get(where={"$and": [{"source_file": filename}, {"source": source}]}, include=[])["ids"])
+    for i in range(0, len(chunks), 100):  # the embedding API limits how much fits in one request
+        collection.upsert(documents=chunks[i : i + 100], ids=ids[i : i + 100], metadatas=metadatas[i : i + 100])
+    outdated = list(previous - set(ids))
+    if outdated:
+        collection.delete(ids=outdated)
     return len(chunks)
 
 
@@ -122,27 +120,29 @@ def ingest_file(path: str, source: str = "computer") -> int:
     whatsapp_server/webhook.py calls directly; ingest_local_file below
     is the @tool wrapper for the agent to call the same thing on request.
     """
+    check_size(Path(path), MAX_INGEST_BYTES)
     text = _extract_text(path)
     return store_text(text, os.path.basename(path), source)
 
 
 @tool
 def ingest_local_file(path: str) -> str:
-    """Read a file from the computer (PDF, DOCX, XLSX, TXT, MD, or an
+    """Read a file from an allowed folder (PDF, DOCX, XLSX, TXT, MD, or an
     image) and make its contents searchable for future questions.
 
     Args:
-        path: Full path to the file
+        path: Full path, or a path relative to the first allowed folder
     """
-    if not os.path.exists(path):
-        return f"File not found: {path}"
     try:
-        count = ingest_file(path, source="computer")
+        real = resolve_allowed(path)
+        if not real.is_file():
+            return f"File not found: {path}"
+        count = ingest_file(str(real), source="computer")
     except ValueError as e:
         return str(e)
     if count == 0:
         return f"No text could be extracted from {os.path.basename(path)}."
-    return f"Ingested {os.path.basename(path)} — {count} chunk(s) now searchable."
+    return f"Ingested {os.path.basename(path)}: {count} chunk(s) now searchable."
 
 
 @tool
@@ -153,9 +153,9 @@ def search_documents(query: str, n_results: int = 5) -> str:
 
     Args:
         query: What you're trying to find or answer
-        n_results: How many passages to return (default 5)
+        n_results: How many passages to return (1-20, default 5)
     """
-    results = _get_collection().query(query_texts=[query], n_results=n_results)
+    results = _get_collection().query(query_texts=[query], n_results=max(1, min(n_results, 20)))
     documents = results.get("documents", [[]])[0]
     metadatas = results.get("metadatas", [[]])[0]
     if not documents:
@@ -164,3 +164,26 @@ def search_documents(query: str, n_results: int = 5) -> str:
         f"[{meta.get('source_file', '?')}, via {meta.get('source', '?')}]:\n{doc}"
         for doc, meta in zip(documents, metadatas)
     )
+
+
+@tool
+def list_documents() -> str:
+    """List the files that have been indexed for search."""
+    counts: dict = {}
+    for meta in _get_collection().get(include=["metadatas"])["metadatas"]:
+        key = (meta.get("source_file", "?"), meta.get("source", "?"))
+        counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return "No files are indexed."
+    return "\n".join(f"- {name} (via {source}, {n} chunk(s))" for (name, source), n in sorted(counts.items()))
+
+
+@tool
+def delete_document(filename: str) -> str:
+    """Remove a file from the search index by its exact name (see list_documents). The file itself is not touched."""
+    collection = _get_collection()
+    ids = collection.get(where={"source_file": filename}, include=[])["ids"]
+    if not ids:
+        return f"No indexed file is called {filename}."
+    collection.delete(ids=ids)
+    return f"Removed {filename} from the index ({len(ids)} chunk(s))."

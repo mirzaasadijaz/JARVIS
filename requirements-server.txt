@@ -1,0 +1,45 @@
+# Everything except voice and desktop control: the terminal chat, the webhook server and their tools.
+# Tested versions are in constraints.txt:  pip install -r requirements-server.txt -c constraints.txt
+
+# --- core / orchestration ---
+langgraph>=1.0,<2
+langgraph-checkpoint-sqlite>=3.0,<4
+langchain>=1.2,<2
+langchain-anthropic           # for OpenAI or Groq also: pip install langchain-openai langchain-groq
+langchain-google-genai
+pydantic-settings
+tzdata                        # time zones on Windows
+langsmith                     # optional tracing, off by default
+
+# --- webhook server ---
+fastapi
+uvicorn
+slowapi
+requests
+
+# --- speech services (used for WhatsApp voice notes too) ---
+deepgram-sdk
+elevenlabs
+
+# --- scheduling ---
+apscheduler>=3.10,<4
+
+# --- memory / embeddings ---
+chromadb
+voyageai
+
+# --- documents ---
+pypdf
+python-docx
+openpyxl
+Pillow
+pytesseract                   # also needs the Tesseract program: apt install tesseract-ocr (Windows: separate installer)
+
+# --- email ---
+google-api-python-client
+google-auth-oauthlib
+
+# --- research / maps / browser ---
+wikipedia
+geopy
+playwright                    # then run once: playwright install chromium

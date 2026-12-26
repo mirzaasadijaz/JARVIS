@@ -1,16 +1,14 @@
-"""Shared ChromaDB embedding function — used by tools/memory.py (notes)
-and tools/documents.py (RAG over ingested files) so both collections
-embed consistently and there's one place to swap providers.
+"""Shared ChromaDB pieces for tools/memory.py (notes) and tools/documents.py (files).
 
-To switch to the free local option instead of Voyage (see the Tech
-Stack Guide — Granite Embedding Multilingual R2, for Urdu support),
-replace the body of __call__ with a sentence-transformers call; nothing
-else in either calling file needs to change.
+Both collections embed the same way, so there is one place to swap providers.
+To use a local model instead of Voyage AI, replace the two embed calls below.
 """
 
 from chromadb.api.types import EmbeddingFunction
 
-from config import settings
+from config import DATA_DIR, ensure_data_dir, settings
+
+MODEL = "voyage-4-lite"
 
 
 class VoyageEmbeddingFunction(EmbeddingFunction):
@@ -18,8 +16,20 @@ class VoyageEmbeddingFunction(EmbeddingFunction):
         settings.require("voyage_api_key")
         import voyageai
 
-        self._client = voyageai.Client(api_key=settings.voyage_api_key)
+        self._client = voyageai.Client(api_key=settings.voyage_api_key, timeout=30, max_retries=2)
 
     def __call__(self, input: list[str]) -> list[list[float]]:
-        result = self._client.embed(texts=input, model="voyage-4-lite", input_type="document")
-        return result.embeddings
+        return self._client.embed(texts=input, model=MODEL, input_type="document").embeddings
+
+    def embed_query(self, input: list[str]) -> list[list[float]]:
+        """Voyage embeds questions differently from the passages that answer them."""
+        return self._client.embed(texts=input, model=MODEL, input_type="query").embeddings
+
+
+def open_collection(name: str):
+    import chromadb
+    from chromadb.config import Settings as ChromaSettings
+
+    ensure_data_dir()
+    client = chromadb.PersistentClient(path=str(DATA_DIR / "chroma"), settings=ChromaSettings(anonymized_telemetry=False))
+    return client.get_or_create_collection(name=name, embedding_function=VoyageEmbeddingFunction())

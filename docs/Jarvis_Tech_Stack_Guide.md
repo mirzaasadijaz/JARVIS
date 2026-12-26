@@ -1,5 +1,7 @@
 # Jarvis — Complete Technical Stack Guide
 
+> **Historical planning document.** Written before the code. Parts of it, such as Evolution API and speaker verification, were never built, and prices and model names are out of date. For the current state see the [README](../README.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+
 A module-by-module breakdown of every Python library and external API you need, with a pick for "best," and clear **Free / Freemium / Paid** labels. Pricing was checked live in August 2026, since several of these (Google Maps, Google's search API, WhatsApp, Claude) changed their pricing models within the last year.
 
 **Legend:** 🟢 Free (no card, no meaningful limit for personal use) · 🟡 Freemium (usable free tier, pay to scale) · 🔴 Paid (card required from day one)

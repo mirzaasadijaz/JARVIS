@@ -1,33 +1,117 @@
-"""browser-use / Playwright wrapper tools — skip this whole file if you
-connect the official Playwright MCP server instead (see the Tech Stack
-Guide, "Built-in tools vs. tools you build yourself").
+"""Playwright browser tools: public web pages only.
 
-Keeps one persistent browser page across tool calls within a run, so
-"go to X" then "click the login button" refers to the same page.
+Keeps one browser page across tool calls, so "go to X" then "click the login
+button" refers to the same page. Playwright's objects only work on the thread
+that created them, so everything here runs on one dedicated thread.
 """
 
+import atexit
+import queue
+import threading
+from concurrent.futures import Future
+
 from langchain_core.tools import tool
-from playwright.sync_api import sync_playwright
 
-_playwright = None
-_browser = None
-_page = None
+from core.safe_urls import check_public_url
+
+ACTION_TIMEOUT_MS = 15_000
 
 
-def _get_page():
-    global _playwright, _browser, _page
-    if _page is None:
-        _playwright = sync_playwright().start()
-        _browser = _playwright.chromium.launch(headless=True)
-        _page = _browser.new_page()
-    return _page
+class _BrowserThread:
+    def __init__(self):
+        self._jobs: queue.Queue = queue.Queue()
+        self._thread = None
+        self._lock = threading.Lock()
+        self._playwright = self._browser = self._page = None
+
+    def run(self, action):
+        """Runs action(page) on the browser thread and returns its result."""
+        with self._lock:
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._work, name="jarvis-browser", daemon=True)
+                self._thread.start()
+        future: Future = Future()
+        self._jobs.put((action, future))
+        return future.result(timeout=60)
+
+    def _work(self):
+        while True:
+            action, future = self._jobs.get()
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(action(self._open_page()))
+            except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                future.set_exception(exc)
+
+    def _open_page(self):
+        if self._page is None or self._page.is_closed():
+            from playwright.sync_api import sync_playwright
+
+            if self._browser is None:
+                self._playwright = sync_playwright().start()
+                self._browser = self._playwright.chromium.launch(headless=True)
+            # A fresh context: no cookies or sign-ins from your own browser, no downloads.
+            context = self._browser.new_context(accept_downloads=False, service_workers="block")
+            context.set_default_timeout(ACTION_TIMEOUT_MS)
+            context.route("**/*", _guard)
+            self._page = context.new_page()
+        return self._page
+
+    def close(self):
+        if self._thread is None or self._browser is None:
+            return
+
+        def shut(_page):
+            self._browser.close()
+            self._playwright.stop()
+            self._page = self._browser = self._playwright = None
+
+        try:
+            future: Future = Future()
+            self._jobs.put((shut, future))
+            future.result(timeout=5)
+        except Exception:  # noqa: BLE001 - best effort while exiting
+            pass
+
+
+def _guard(route) -> None:
+    """Checks every request, so a page or a redirect can't reach your machine or network."""
+    url = route.request.url
+    if url.startswith(("data:", "blob:")):
+        route.continue_()
+        return
+    try:
+        check_public_url(url)
+    except ValueError:
+        route.abort("blockedbyclient")
+    else:
+        route.continue_()
+
+
+_browser_thread = _BrowserThread()
+atexit.register(_browser_thread.close)
 
 
 @tool
 def browser_navigate(url: str) -> str:
-    """Navigate the browser to a URL."""
-    _get_page().goto(url, wait_until="domcontentloaded")
-    return f"Navigated to {url}"
+    """Open a public http(s) web page in the browser."""
+    try:
+        check_public_url(url)
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+    def go(page):
+        page.goto(url, wait_until="domcontentloaded")
+        # A redirect is followed by the browser without asking _guard again, so look at where we ended up.
+        try:
+            check_public_url(page.url)
+        except ValueError:
+            page.goto("about:blank")
+            return "Error: that page redirected to an address Jarvis won't open."
+        return f"Navigated to {page.url}"
+
+    return _browser_thread.run(go)
 
 
 @tool
@@ -38,7 +122,7 @@ def browser_click(selector: str) -> str:
         selector: A CSS selector (e.g. "#submit-button") or visible text
             (Playwright's `text=` prefix also works here, e.g. "text=Log in")
     """
-    _get_page().click(selector)
+    _browser_thread.run(lambda page: page.click(selector))
     return f"Clicked: {selector}"
 
 
@@ -50,25 +134,22 @@ def browser_type(selector: str, text: str) -> str:
         selector: CSS selector for the input field
         text: The text to type
     """
-    _get_page().fill(selector, text)
-    return f"Typed into {selector}: {text}"
+    _browser_thread.run(lambda page: page.fill(selector, text))
+    return f"Typed {len(text)} characters into {selector}"
 
 
 @tool
 def browser_get_text() -> str:
     """Get the visible text content of the current page."""
-    return _get_page().inner_text("body")
+    return _browser_thread.run(lambda page: page.inner_text("body"))
 
 
 @tool
 def browser_get_html() -> str:
-    """Get the full HTML of the current page."""
-    return _get_page().content()
+    """Get the HTML of the current page (long pages are cut)."""
+    return _browser_thread.run(lambda page: page.content())
 
 
 def close() -> None:
-    """Call when shutting down — not an agent tool, just cleanup."""
-    if _browser:
-        _browser.close()
-    if _playwright:
-        _playwright.stop()
+    """Call when shutting down. Not an agent tool, just cleanup."""
+    _browser_thread.close()

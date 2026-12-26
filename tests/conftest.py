@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 import os
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -26,10 +27,24 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-# config.Settings() insists on one brain key at import time; these tests never call a real LLM.
-os.environ.setdefault("GOOGLE_API_KEY", "test-key")
-os.environ["WEBHOOK_SECRET"] = "test-secret"
-os.environ.setdefault("LOG_LEVEL", "INFO")
+# Isolation, set before anything imports config: no real .env, no real keys, no real data folder.
+LID = "22952607240241@lid"  # the test owner's hidden-id chat
+PHONE = "923001234567@c.us"  # the test owner's phone-number chat
+STRANGER = "447700900123@c.us"
+
+_TMP = tempfile.TemporaryDirectory(prefix="jarvis-tests-")
+for _name in list(os.environ):
+    if _name.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET")) or _name.upper().startswith(("JARVIS_", "WHATSAPP_", "LANGCHAIN_", "LANGSMITH_")):
+        del os.environ[_name]
+os.environ.update(
+    JARVIS_ENV_FILE=os.devnull,
+    JARVIS_DATA_DIR=os.path.join(_TMP.name, "data"),
+    GOOGLE_API_KEY="test-key-not-real",
+    WEBHOOK_SECRET="test-secret",
+    WHATSAPP_ENABLED="true",
+    JARVIS_OWNER_NUMBER=f"{LID}, +92 300 1234567",
+    LOG_LEVEL="INFO",
+)
 
 from langchain.agents import create_agent  # noqa: E402
 from langchain.agents.middleware import HumanInTheLoopMiddleware  # noqa: E402
@@ -130,6 +145,46 @@ def make_agent():
         c.close()
 
 
+@pytest.fixture(autouse=True)
+def no_real_network(monkeypatch):
+    """Any test that tries to reach a real service fails instead of sending something."""
+    real_connect, real_lookup = socket.socket.connect, socket.getaddrinfo
+
+    def connect(self, address):
+        if self.family in (socket.AF_INET, socket.AF_INET6) and address[0] not in ("127.0.0.1", "::1", "localhost"):
+            raise AssertionError(f"a test tried to connect to {address[0]}")
+        return real_connect(self, address)
+
+    def lookup(host, *args, **kwargs):
+        if host in ("127.0.0.1", "::1", "localhost", None):
+            return real_lookup(host, *args, **kwargs)
+        raise AssertionError(f"a test tried to look up {host}")
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+
+
+@pytest.fixture(autouse=True)
+def fresh_limits():
+    """Rate limits and the spend counter are process-wide; one test must not use up another's."""
+    from core import cost_tracker
+    from tools import whatsapp
+
+    whatsapp._sends.reset()
+    cost_tracker.STATE_PATH.unlink(missing_ok=True)
+
+
+@pytest.fixture
+def as_owner():
+    """Runs the test body inside an owner turn at the terminal."""
+    from core.turn import Channel, Principal, Turn, reset_turn, set_turn
+
+    turn = Turn(principal=Principal.OWNER, channel=Channel.TERMINAL)
+    token = set_turn(turn)
+    yield turn
+    reset_turn(token)
+
+
 # ---------------------------------------------------------------------------------------------
 # Fake Node bridge
 # ---------------------------------------------------------------------------------------------
@@ -140,6 +195,7 @@ class FakeBridge:
 
     def __init__(self):
         self.requests = []  # [(path, json_body)]
+        self.signatures_ok = []
         self.status = 200
         self.body = {"status": "sent", "to": "x", "via": "direct"}
         self.raw_body = None  # set to a str to answer with non-JSON (e.g. a proxy's HTML error page)
@@ -161,7 +217,10 @@ class FakeBridge:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("content-length", 0))
-                outer.requests.append((self.path, json.loads(self.rfile.read(length) or b"{}")))
+                raw = self.rfile.read(length)
+                expected = "sha256=" + hmac.new(b"test-secret", raw, hashlib.sha256).hexdigest()
+                outer.signatures_ok.append(self.headers.get("x-jarvis-signature") == expected)
+                outer.requests.append((self.path, json.loads(raw or b"{}")))
                 payload = (outer.raw_body if outer.raw_body is not None else json.dumps(outer.body)).encode()
                 self.send_response(outer.status)
                 self.send_header("content-type", "application/json")
@@ -173,7 +232,7 @@ class FakeBridge:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(target=self._server.serve_forever, args=(0.02,), daemon=True).start()
         return f"http://127.0.0.1:{self._server.server_address[1]}"
 
     def stop(self):
@@ -202,8 +261,9 @@ def webhook_client():
     from fastapi.testclient import TestClient
 
     from whatsapp_server.security import limiter
-    from whatsapp_server.webhook import app
+    from whatsapp_server.webhook import _sender_window, app
 
+    _sender_window.reset()
     limiter.reset()  # 30/minute per IP would otherwise be exhausted across tests
     Stubs.agent = None
     Stubs.transcribe = staticmethod(lambda audio: "")

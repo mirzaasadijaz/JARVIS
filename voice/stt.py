@@ -33,5 +33,6 @@ def transcribe(audio_bytes: bytes) -> str:
         language="multi",
         smart_format=True,
         punctuate=True,
+        request_options={"timeout_in_seconds": 30},
     )
     return response.results.channels[0].alternatives[0].transcript

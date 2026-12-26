@@ -1,0 +1,35 @@
+# Example systemd unit for the unofficial WhatsApp bridge. Log in once by hand first,
+# as the same user, so the QR code can be scanned:
+#   sudo -u jarvis env HOME=/opt/jarvis WEBHOOK_SECRET=... node /opt/jarvis/whatsapp_bridge/server.js
+#
+# /etc/jarvis/bridge.env holds only what the bridge needs, not your other API keys:
+#   WEBHOOK_SECRET=<same value as in .env>
+#   sudo chown root: /etc/jarvis/bridge.env && sudo chmod 600 /etc/jarvis/bridge.env
+
+[Unit]
+Description=Jarvis WhatsApp bridge (experimental, unofficial)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=jarvis
+Environment=HOME=/opt/jarvis
+EnvironmentFile=/etc/jarvis/bridge.env
+WorkingDirectory=/opt/jarvis/whatsapp_bridge
+ExecStart=/usr/bin/env node server.js
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+# Fewer restrictions than the server: the bridge drives a Chromium browser, whose own
+# sandbox needs user namespaces.
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

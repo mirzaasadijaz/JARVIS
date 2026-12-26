@@ -26,15 +26,30 @@ an exception or an empty WhatsApp message:
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Callable, Optional
 
+from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
+
+from config import settings
+from core.cost_tracker import BudgetExceeded
+from core.turn import Channel, Principal, ToolEvent, Turn, TurnTimeout, reset_turn, set_turn
 
 logger = logging.getLogger(__name__)
 
 # How many times in a row a pause may be answered within one message. The model can in
-# principle ask for another sensitive tool right after being refused the first.
+# principle ask for another sensitive tool right after being refused the first. With a
+# person answering, a task may legitimately need several approvals in a row.
 MAX_APPROVAL_ROUNDS = 3
+MAX_INTERACTIVE_ROUNDS = 15
+
+# Each loop of the agent passes through about a dozen graph steps (one per middleware hook).
+# This is the last line of defence; the per-message call limits normally stop a loop first.
+_STEPS_PER_LOOP = 15
+
+GENERIC_ERROR = "Sorry, something went wrong on my side, so I couldn't answer that. Please try again in a moment."
+STOPPED_LOOP = "I stopped because this was taking too many steps. Try asking for a smaller part of it."
 
 DEFAULT_DECLINE_MESSAGE = (
     "Not approved: this action can't be confirmed from here. Tell the user in one short "
@@ -96,9 +111,9 @@ def _resume_command(pending: list, decide: Decider) -> Optional[Command]:
     return Command(resume=answers)  # several simultaneous pauses are resumed by interrupt id
 
 
-def _settle(agent: Any, config: dict, result: Any, decide: Decider) -> Any:
+def _settle(agent: Any, config: dict, result: Any, decide: Decider, rounds: int = MAX_APPROVAL_ROUNDS) -> Any:
     """Keeps answering approval pauses until the run produces a final answer."""
-    for _ in range(MAX_APPROVAL_ROUNDS):
+    for _ in range(rounds):
         pending = result.get("__interrupt__") if isinstance(result, dict) else None
         if not pending:
             return result
@@ -107,8 +122,22 @@ def _settle(agent: Any, config: dict, result: Any, decide: Decider) -> Any:
             return result
         result = agent.invoke(command, config=config)
     if isinstance(result, dict) and result.get("__interrupt__"):
-        logger.warning("Agent is still waiting for approval after %d rounds; the next message will clear it.", MAX_APPROVAL_ROUNDS)
+        logger.warning("Agent is still waiting for approval after %d rounds; the next message will clear it.", rounds)
     return result
+
+
+def friendly_error(exc: BaseException) -> str:
+    """A sentence for the owner. Never contains the raw error, which can hold keys or prompts."""
+    if isinstance(exc, (BudgetExceeded, TurnTimeout)):
+        return str(exc)
+    if isinstance(exc, GraphRecursionError):
+        return STOPPED_LOOP
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status in (401, 403):
+        return "The AI provider rejected the API key. Check it in .env."
+    if status == 429:
+        return "The AI provider's rate limit or quota is used up. Try again later."
+    return GENERIC_ERROR
 
 
 def ask_jarvis(
@@ -116,31 +145,60 @@ def ask_jarvis(
     text: str,
     thread_id: str,
     *,
+    principal: Principal = Principal.CONTACT,
+    channel: Channel = Channel.WHATSAPP,
     decline_message: str = DEFAULT_DECLINE_MESSAGE,
     on_interrupt: Optional[Decider] = None,
+    on_event: Optional[Callable[[ToolEvent], None]] = None,
 ) -> str:
     """Sends `text` to the agent on `thread_id` and returns its reply as plain text ("" if none).
 
-    on_interrupt: optional callback to answer approval requests itself (the terminal
-    uses it to ask you y/n). Without one, every sensitive action is declined.
-    May raise whatever the agent raises (LLM outage, quota ...): callers decide how to report that.
+    principal: who is asking. Defaults to the least privileged, so a caller that forgets
+    it cannot hand a stranger your tools.
+    on_interrupt: optional callback that asks a person to approve sensitive actions.
+    Without one, every sensitive action is declined.
+    on_event: optional callback told when each tool starts and ends (for a status display).
+    May raise whatever the agent raises (LLM outage, quota ...): callers report it, see friendly_error.
     """
-    config = {"configurable": {"thread_id": thread_id}}
+    config = {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": settings.max_model_calls * _STEPS_PER_LOOP + 20,
+    }
+    turn = Turn(
+        principal=principal,
+        channel=channel,
+        deadline=time.monotonic() + settings.turn_timeout_seconds,
+        on_event=on_event,
+    )
 
-    def decide(requests: list) -> list:
-        if on_interrupt is not None:
-            return on_interrupt(requests)
+    def refuse_all(requests: list) -> list:
         return [{"type": "reject", "message": decline_message} for _ in requests]
 
-    # Heal a conversation that an older version left waiting for an approval nobody could give.
-    try:
-        stuck = list(getattr(agent.get_state(config), "interrupts", None) or ())
-    except Exception:  # no checkpointer / unreadable state: nothing to heal
-        stuck = []
-    if stuck:
-        logger.warning("Thread %s was left waiting for an approval; declining it before continuing.", thread_id)
-        _settle(agent, config, {"__interrupt__": stuck}, decide)
+    def decide(requests: list) -> list:
+        # Only the owner can approve anything, however the caller is wired up.
+        if on_interrupt is None or principal is not Principal.OWNER:
+            return refuse_all(requests)
+        asked = time.monotonic()
+        try:
+            return on_interrupt(requests)
+        finally:
+            turn.deadline += time.monotonic() - asked  # thinking time is yours, not the agent's
 
-    result = agent.invoke({"messages": [{"role": "user", "content": text}]}, config=config)
-    result = _settle(agent, config, result, decide)
-    return _final_reply(result)
+    token = set_turn(turn)
+    try:
+        # Heal a conversation that was left waiting for an approval nobody gave. Always declined:
+        # the person answering now has not seen what that old request was about.
+        try:
+            stuck = list(getattr(agent.get_state(config), "interrupts", None) or ())
+        except Exception:  # no checkpointer / unreadable state: nothing to heal
+            stuck = []
+        if stuck:
+            logger.warning("A conversation was left waiting for an approval; declining it before continuing.")
+            _settle(agent, config, {"__interrupt__": stuck}, refuse_all)
+
+        result = agent.invoke({"messages": [{"role": "user", "content": text}]}, config=config)
+        result = _settle(agent, config, result, decide, MAX_INTERACTIVE_ROUNDS if on_interrupt else MAX_APPROVAL_ROUNDS)
+    finally:
+        reset_turn(token)
+    reply = _final_reply(result)
+    return STOPPED_LOOP if reply.startswith("Model call limits exceeded") else reply

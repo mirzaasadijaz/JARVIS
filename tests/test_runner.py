@@ -3,6 +3,7 @@
 from langchain_core.messages import AIMessage
 
 from core.runner import ask_jarvis, message_text
+from core.turn import Principal
 
 SENSITIVE = AIMessage(
     content="",
@@ -70,7 +71,7 @@ def test_terminal_callback_can_approve(make_agent):
         seen.extend(r["name"] for r in requests)
         return [{"type": "approve"} for _ in requests]
 
-    assert ask_jarvis(agent, "send hi", "t", on_interrupt=approve) == "Sent it."
+    assert ask_jarvis(agent, "send hi", "t", principal=Principal.OWNER, on_interrupt=approve) == "Sent it."
     assert seen == ["send_whatsapp_message"]
 
 
@@ -103,6 +104,7 @@ def test_tool_call_cap_is_per_message_so_long_lived_threads_keep_working():
 
     from conftest import ScriptedModel, get_time
     from core.middleware import build_middleware
+    from core.policy import ToolPolicy
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     turns = 30  # more than the cap of 25: the old thread_limit would have refused the last five
@@ -111,7 +113,7 @@ def test_tool_call_cap_is_per_message_so_long_lived_threads_keep_working():
         script += [AIMessage(content="", tool_calls=[{"name": "get_time", "args": {}, "id": f"c{i}"}]), AIMessage(content=f"done {i}")]
     model = ScriptedModel(script=script, seen=[])
 
-    stack = build_middleware(model)  # build_middleware only passes the "model string" on to SummarizationMiddleware
+    stack = build_middleware(model, policies={"get_time": ToolPolicy("Test", "tells the time", contact_ok=True)})
     limiter = next(m for m in stack if isinstance(m, ToolCallLimitMiddleware))
     assert limiter.thread_limit is None and limiter.run_limit == 25
 

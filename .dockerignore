@@ -1,0 +1,15 @@
+# Without this file, COPY would bake your keys and conversations into the image.
+.env
+.env.*
+!.env.example
+.git
+.github
+data
+venv
+.venv
+**/__pycache__
+**/.pytest_cache
+.ruff_cache
+whatsapp_bridge
+tests
+docs

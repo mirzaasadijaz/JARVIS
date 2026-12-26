@@ -42,5 +42,6 @@ def synthesize_speech(text: str, voice_id: str = DEFAULT_VOICE_ID, as_mp3: bool 
         text=text,
         model_id="eleven_flash_v2_5",
         output_format=output_format,
+        request_options={"timeout_in_seconds": 30},
     )
     return b"".join(audio_chunks)

@@ -1,9 +1,28 @@
+# secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+token*.json
+
+# personal data: conversations, notes, counters, contacts
+data/**
+!data/**/
+!data/chroma/.gitkeep
+!data/voice_profiles/.gitkeep
+*.db
+*.db-*
+*.sqlite*
+.wwebjs_auth/
+.wwebjs_cache/
+
+# tooling
 venv/
+.venv/
+node_modules/
 __pycache__/
 *.pyc
-*.db
-data/chroma/*
-!data/chroma/.gitkeep
-data/voice_profiles/*
-!data/voice_profiles/.gitkeep
+.pytest_cache/
+.ruff_cache/
