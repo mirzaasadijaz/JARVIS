@@ -42,6 +42,7 @@ The tools are ordinary Python functions. All cross-cutting rules live in middlew
 | `core/providers.py` | Chooses the model and optional fallbacks |
 | `core/sessions.py` | Saved conversations |
 | `core/safe_paths.py`, `core/safe_urls.py` | Which files and addresses are allowed |
+| `core/public_proxy.py` | The only way out for the browser: checks every connection, redirects included |
 | `core/untrusted.py`, `core/redaction.py` | Marks outside text; masks secrets |
 | `whatsapp_server/access.py` | Owner, contact or no reply, from the chat id |
 
@@ -94,10 +95,11 @@ flowchart LR
     F --> Q[Background task<br/>one at a time per sender] --> R[Runner]
 ```
 
-whatsapp-web.js only exists for Node.js, so the bridge is a separate process that moves messages and makes no decisions. Both directions are signed with HMAC-SHA256 over the request body using `WEBHOOK_SECRET`. The server answers the bridge at once and does the slow work afterwards.
+whatsapp-web.js only exists for Node.js, so the bridge is a separate process that moves messages and makes no decisions. Both directions are signed with HMAC-SHA256 over a timestamp and the request body, using `WEBHOOK_SECRET`. Requests older than five minutes and repeated ones are refused, so both clocks must be right. The server answers the bridge at once and does the slow work afterwards.
 
 ## Memory
 
 - **Conversations** are LangGraph checkpoints in SQLite, one thread id per conversation. Nothing said in one thread is visible in another. Deleting overwrites the rows and empties SQLite's write-ahead log.
 - **Exposure** is stored with the conversation: whether it has contained private data or text from outside. It survives summarizing, and it decides when saving notes and opening pages need approval.
+- **Alarms and reminders** are rows in SQLite, shared by all running parts of Jarvis. Each due row is claimed by one of them, so it is announced once.
 - **Notes and documents** are separate ChromaDB collections with Voyage embeddings. Ids are derived from the content, which prevents duplicates.

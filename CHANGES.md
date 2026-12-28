@@ -1,5 +1,14 @@
 # Changes
 
+## 28 December 2026: closing known gaps
+
+- **Update the bridge and the server together again.** Signed requests now carry a timestamp and are accepted once. Run `npm ci` in `whatsapp_bridge`; it needs Node.js 22.12 or newer.
+- `npm audit` for the bridge went from 17 advisories to 0. Packages that only the unused RemoteAuth login needs are no longer installed, and two others are replaced by newer versions.
+- The browser reaches the internet through a local checking proxy, so redirects and changing DNS answers cannot lead it to your own network. A proxy configured in your system is not used.
+- Alarms and reminders survive a restart and are shared by the voice, server and terminal parts.
+- Conversation summaries count towards the daily cost cap.
+- CI builds the full Docker image, checks its OCR, starts the server and starts real Chrome for the bridge.
+
 ## December 2026: reliability, permissions and documentation
 
 ### If you already use JARVIS, do this

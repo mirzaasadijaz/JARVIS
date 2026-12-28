@@ -2,8 +2,8 @@
 
 No LLM provider exposes real-time spend, so this estimates cost from the token
 counts each response reports. CostMiddleware records every agent model call and
-PolicyMiddleware checks the cap before each one. Not counted: the model calls that
-write conversation summaries, speech services and embeddings. Resets at midnight.
+PolicyMiddleware checks the cap before each one. Conversation summaries are counted
+too. Not counted: speech services and embeddings. Resets at midnight.
 """
 
 import json

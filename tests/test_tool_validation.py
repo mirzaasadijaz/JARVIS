@@ -1,6 +1,8 @@
 """Input checks inside the tools: files, web addresses, programs, email, reminders, sends."""
 
 import os
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import socket
 import subprocess
 from types import SimpleNamespace
@@ -216,8 +218,54 @@ def test_instagram_stops_if_the_first_step_fails(monkeypatch):
 # -- reminders ------------------------------------------------------------------------------------------------
 
 
-def test_reminders(monkeypatch):
-    scheduling.scheduler.remove_all_jobs()
+@pytest.fixture
+def spoken(tmp_path, monkeypatch):
+    """An empty reminder list; what gets announced is collected instead of spoken."""
+    heard = []
+    monkeypatch.setattr(scheduling, "DB_PATH", tmp_path / "reminders.db")
+    monkeypatch.setattr(scheduling, "_announce", heard.append)
+    return heard
+
+
+def at(monkeypatch, text):
+    monkeypatch.setattr(scheduling, "_now", lambda: datetime.fromisoformat(text).replace(tzinfo=ZoneInfo("Asia/Karachi")))
+
+
+def test_a_due_reminder_is_announced_once(spoken, monkeypatch):
+    at(monkeypatch, "2026-12-28T09:00:00")
+    scheduling.schedule_reminder.invoke({"when": "2026-12-28T10:00:00", "message": "call Ahmed"})
+    scheduling.announce_due()
+    assert spoken == []
+    at(monkeypatch, "2026-12-28T10:00:01")
+    scheduling.announce_due()
+    scheduling.announce_due()
+    assert spoken == ["call Ahmed"] and "No upcoming" in scheduling.list_reminders.invoke({})
+
+
+def test_after_a_restart_reminders_are_kept_and_missed_ones_reported(spoken, monkeypatch):
+    at(monkeypatch, "2026-12-28T09:00:00")
+    scheduling.schedule_reminder.invoke({"when": "2026-12-28T10:00:00", "message": "call Ahmed"})
+    scheduling.set_alarm.invoke({"hour": 7, "minute": 30, "label": "wake up"})
+    monkeypatch.setattr(scheduling, "_process", "after-restart")
+    at(monkeypatch, "2026-12-29T09:00:00")
+    scheduling.announce_due()
+    assert spoken == ["call Ahmed (missed, it was for 28 December, 10:00)"], "a stale daily alarm stays silent"
+    assert "2026-12-30 07:30" in scheduling.list_reminders.invoke({})
+
+
+def test_other_processes_wait_for_the_one_that_set_the_alarm(spoken, monkeypatch):
+    at(monkeypatch, "2026-12-28T09:00:00")
+    scheduling.set_alarm.invoke({"hour": 10, "minute": 0, "label": "tea"})
+    monkeypatch.setattr(scheduling, "_process", "another")
+    at(monkeypatch, "2026-12-28T10:00:05")
+    scheduling.announce_due()
+    assert spoken == []
+    at(monkeypatch, "2026-12-28T10:00:20")
+    scheduling.announce_due()
+    assert spoken == ["tea"] and "2026-12-29 10:00" in scheduling.list_reminders.invoke({})
+
+
+def test_reminders(spoken, monkeypatch):
     remind = scheduling.schedule_reminder.invoke
     assert "in the past" in remind({"when": "2020-01-01T10:00:00", "message": "x"})
     assert "must look like" in remind({"when": "tomorrow", "message": "x"})

@@ -12,6 +12,7 @@ from concurrent.futures import Future
 
 from langchain_core.tools import tool
 
+from core.public_proxy import start_public_proxy
 from core.safe_urls import check_public_url
 
 ACTION_TIMEOUT_MS = 15_000
@@ -22,7 +23,7 @@ class _BrowserThread:
         self._jobs: queue.Queue = queue.Queue()
         self._thread = None
         self._lock = threading.Lock()
-        self._playwright = self._browser = self._page = None
+        self._playwright = self._browser = self._page = self._proxy = None
 
     def run(self, action):
         """Runs action(page) on the browser thread and returns its result."""
@@ -50,7 +51,14 @@ class _BrowserThread:
 
             if self._browser is None:
                 self._playwright = sync_playwright().start()
-                self._browser = self._playwright.chromium.launch(headless=True)
+                if self._proxy is None:
+                    self._proxy, self._proxy_url = start_public_proxy()
+                self._browser = self._playwright.chromium.launch(
+                    headless=True,
+                    # "<-loopback>": by default the browser would skip the proxy for local addresses.
+                    proxy={"server": self._proxy_url, "bypass": "<-loopback>"},
+                    args=["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+                )
             # A fresh context: no cookies or sign-ins from your own browser, no downloads.
             context = self._browser.new_context(accept_downloads=False, service_workers="block")
             context.set_default_timeout(ACTION_TIMEOUT_MS)
@@ -76,7 +84,7 @@ class _BrowserThread:
 
 
 def _guard(route) -> None:
-    """Checks every request, so a page or a redirect can't reach your machine or network."""
+    """Refuses other kinds of address early. The proxy (core/public_proxy.py) is what checks every connection."""
     url = route.request.url
     if url.startswith(("data:", "blob:")):
         route.continue_()
@@ -103,7 +111,7 @@ def browser_navigate(url: str) -> str:
 
     def go(page):
         page.goto(url, wait_until="domcontentloaded")
-        # A redirect is followed by the browser without asking _guard again, so look at where we ended up.
+        # The proxy already refused a redirect to a local address. Say so instead of showing its error page.
         try:
             check_public_url(page.url)
         except ValueError:

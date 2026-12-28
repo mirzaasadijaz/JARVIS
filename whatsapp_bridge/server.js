@@ -18,8 +18,8 @@ const { Client, LocalAuth, MessageMedia } = require("whatsapp-web.js");
 const qrcode = require("qrcode-terminal");
 const express = require("express");
 const axios = require("axios");
-const crypto = require("crypto");
 const { BridgeError, sendWithFallback, toBridgeError } = require("./sender");
+const { sign, createReplayGuard } = require("./signing");
 
 const JARVIS_WEBHOOK_URL = process.env.JARVIS_WEBHOOK_URL || "http://localhost:8000/webhook";
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
@@ -106,9 +106,9 @@ async function attachMedia(msg, payload) {
 
 async function forwardToJarvis(payload) {
   const body = JSON.stringify(payload);
-  const signature = "sha256=" + crypto.createHmac("sha256", WEBHOOK_SECRET).update(body).digest("hex");
+  const timestamp = String(Date.now());
   await axios.post(JARVIS_WEBHOOK_URL, body, {
-    headers: { "Content-Type": "application/json", "x-webhook-signature": signature },
+    headers: { "Content-Type": "application/json", "x-webhook-timestamp": timestamp, "x-webhook-signature": sign(WEBHOOK_SECRET, body, timestamp) },
     timeout: 30000, // Jarvis acknowledges immediately and does the real work in the background
     maxBodyLength: Infinity,
     maxContentLength: Infinity,
@@ -177,11 +177,11 @@ app.use(
   })
 );
 
+const acceptOnce = createReplayGuard(WEBHOOK_SECRET);
+
 function requireSignature(req, res, next) {
-  const expected = Buffer.from("sha256=" + crypto.createHmac("sha256", WEBHOOK_SECRET).update(req.rawBody || "").digest("hex"));
-  const provided = Buffer.from(String(req.headers["x-jarvis-signature"] || ""));
-  if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
-    return res.status(401).json({ error: "Missing or wrong signature. WEBHOOK_SECRET must be the same in .env and in the bridge's environment.", code: "bad_signature" });
+  if (!acceptOnce(req.rawBody || "", req.headers["x-jarvis-timestamp"], req.headers["x-jarvis-signature"])) {
+    return res.status(401).json({ error: "Missing, wrong, old or repeated signature. WEBHOOK_SECRET must be the same in .env and in the bridge's environment, and both clocks must be right.", code: "bad_signature" });
   }
   next();
 }

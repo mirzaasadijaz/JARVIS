@@ -31,11 +31,10 @@ def get_agent():
 def _start_scheduler() -> None:
     """Alarms and reminders need the scheduler running."""
     try:
-        from tools.scheduling import scheduler
+        from tools.scheduling import start
     except Exception:  # noqa: BLE001 - load_tools already reported why
         return
-    if not scheduler.running:
-        scheduler.start()
+    start()
 
 
 def __getattr__(name: str):

@@ -68,12 +68,14 @@ test.after(async () => {
   process.removeAllListeners("SIGTERM");
 });
 
-const sign = (raw, secret = SECRET) => "sha256=" + crypto.createHmac("sha256", secret).update(raw).digest("hex");
+let clock = Date.now();
+const nextStamp = () => String(clock++); // never the same twice, like a real clock
+const hmac = (raw, timestamp, secret = SECRET) => "sha256=" + crypto.createHmac("sha256", secret).update(`${timestamp}.${raw}`).digest("hex");
 
-const post = (path, body, signature = sign(JSON.stringify(body))) =>
+const post = (path, body, { timestamp = nextStamp(), signature = hmac(JSON.stringify(body), timestamp) } = {}) =>
   fetch(base + path, {
     method: "POST",
-    headers: { "content-type": "application/json", ...(signature ? { "x-jarvis-signature": signature } : {}) },
+    headers: { "content-type": "application/json", ...(signature ? { "x-jarvis-signature": signature, "x-jarvis-timestamp": timestamp } : {}) },
     body: JSON.stringify(body),
   }).then(async (r) => ({
     status: r.status,
@@ -136,11 +138,12 @@ test("POST /send-audio sends a voice note and validates input", async () => {
 test("unsigned or wrongly signed send requests are refused and nothing is sent", async () => {
   const before = wa.sent.length;
   const body = { to: LID, text: "forged" };
-  for (const signature of [null, "sha256=", "sha256=é".normalize("NFD").replace(/[^\x00-\x7f]/g, "x"), sign(JSON.stringify(body), "other-secret"), sign('{"to":"x"}')]) {
-    const r = await post("/send-text", body, signature);
+  const stamp = nextStamp();
+  for (const signature of [null, "sha256=", "sha256=é".normalize("NFD").replace(/[^\x00-\x7f]/g, "x"), hmac(JSON.stringify(body), stamp, "other-secret"), hmac('{"to":"x"}', stamp)]) {
+    const r = await post("/send-text", body, { timestamp: stamp, signature });
     assert.equal(r.status, 401, String(signature));
   }
-  assert.equal((await post("/send-audio", { to: LID, audio_base64: "AAAA" }, null)).status, 401);
+  assert.equal((await post("/send-audio", { to: LID, audio_base64: "AAAA" }, { signature: null })).status, 401);
   assert.equal(wa.sent.length, before);
 });
 
@@ -161,12 +164,21 @@ test("a dead browser session is a 503, not a crash", async () => {
 });
 
 // ---------------------------------------------------------------------------------------------
+test("an old or repeated send request is refused", async () => {
+  const body = { to: LID, text: "once" };
+  const timestamp = nextStamp();
+  assert.equal((await post("/send-text", body, { timestamp })).status, 200);
+  assert.equal((await post("/send-text", body, { timestamp })).status, 401, "replayed");
+  assert.equal((await post("/send-text", body, { timestamp: String(Date.now() - 301_000) })).status, 401, "too old");
+  assert.equal(wa.sent.filter((m) => m.content === "once").length, 1);
+});
+
 test("incoming 1:1 text is forwarded with a valid HMAC signature", async () => {
   received.length = 0;
   await bridge.handleIncoming(fakeMsg());
   assert.equal(received.length, 1);
   const { raw, headers, json } = received[0];
-  const expected = "sha256=" + crypto.createHmac("sha256", SECRET).update(raw).digest("hex");
+  const expected = hmac(raw, headers["x-webhook-timestamp"]);
   assert.equal(headers["x-webhook-signature"], expected);
   assert.deepEqual(json, { sender: LID, from_me: false, type: "text", text: "hello jarvis" });
 });
