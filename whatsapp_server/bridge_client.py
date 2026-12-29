@@ -14,13 +14,13 @@ registered on WhatsApp…") instead of a bare HTTP 500 and a stack trace.
 
 import base64
 import binascii
-import hashlib
-import hmac
 import json
+import time
 
 import requests
 
 from config import settings
+from whatsapp_server.signing import sign
 
 
 class BridgeError(RuntimeError):
@@ -41,8 +41,12 @@ def _post(path: str, payload: dict, timeout: float, what: str) -> dict:
     base = settings.whatsapp_bridge_url.rstrip("/")
     # Signed with the shared secret: other programs on this machine must not be able to send as you.
     body = json.dumps(payload).encode()
-    signature = hmac.new(settings.webhook_secret.encode(), body, hashlib.sha256).hexdigest()
-    headers = {"content-type": "application/json", "x-jarvis-signature": f"sha256={signature}"}
+    timestamp = str(int(time.time() * 1000))
+    headers = {
+        "content-type": "application/json",
+        "x-jarvis-timestamp": timestamp,
+        "x-jarvis-signature": sign(settings.webhook_secret, body, timestamp),
+    }
     try:
         response = requests.post(f"{base}{path}", data=body, headers=headers, timeout=timeout)
     except requests.exceptions.ConnectionError as exc:

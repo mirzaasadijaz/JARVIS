@@ -9,8 +9,7 @@ ElevenLabs, ChromaDB — so the tests need no API keys, no network and no hardwa
 Run from the project root:   pytest -q
 """
 
-import hashlib
-import hmac
+import itertools
 import json
 import os
 import socket
@@ -18,6 +17,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,6 +52,10 @@ from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E4
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 from langchain_core.tools import tool  # noqa: E402
 from langgraph.checkpoint.sqlite import SqliteSaver  # noqa: E402
+
+from whatsapp_server.signing import sign  # noqa: E402
+
+_older = itertools.count()
 
 # ---------------------------------------------------------------------------------------------
 # Stand-ins for the heavy modules whatsapp_server.webhook imports. Tests steer them via `Stubs`.
@@ -218,7 +222,7 @@ class FakeBridge:
             def do_POST(self):
                 length = int(self.headers.get("content-length", 0))
                 raw = self.rfile.read(length)
-                expected = "sha256=" + hmac.new(b"test-secret", raw, hashlib.sha256).hexdigest()
+                expected = sign("test-secret", raw, self.headers.get("x-jarvis-timestamp", ""))
                 outer.signatures_ok.append(self.headers.get("x-jarvis-signature") == expected)
                 outer.requests.append((self.path, json.loads(raw or b"{}")))
                 payload = (outer.raw_body if outer.raw_body is not None else json.dumps(outer.body)).encode()
@@ -276,5 +280,6 @@ def webhook_client():
 
 def signed_post(client, payload, secret="test-secret", raw=None):
     body = raw if raw is not None else json.dumps(payload, separators=(",", ":")).encode()
-    signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return client.post("/webhook", content=body, headers={"x-webhook-signature": signature, "content-type": "application/json"})
+    timestamp = str(time.time_ns() // 1_000_000 - next(_older))  # never the same twice, like a real clock
+    headers = {"x-webhook-timestamp": timestamp, "x-webhook-signature": sign(secret, body, timestamp), "content-type": "application/json"}
+    return client.post("/webhook", content=body, headers=headers)

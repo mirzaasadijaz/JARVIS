@@ -393,3 +393,17 @@ def test_extract_incoming_message_valid_and_invalid():
     for bad in (None, [], "x", {}, {"type": "text"}, {"sender": "x"}):
         with pytest.raises(ValueError):
             extract_incoming_message(bad)
+
+
+def test_an_old_or_repeated_webhook_request_is_refused():
+    import time
+
+    from whatsapp_server.signing import ReplayGuard, sign
+
+    guard, now = ReplayGuard(), str(int(time.time() * 1000))
+    old = str(int(now) - 301_000)
+    assert guard.accept("s", b"{}", now, sign("s", b"{}", now))
+    assert not guard.accept("s", b"{}", now, sign("s", b"{}", now)), "replayed"
+    assert not guard.accept("s", b"{}", old, sign("s", b"{}", old)), "too old"
+    assert not guard.accept("s", b"{}", str(int(now) + 1), sign("s", b"{}", now)), "the timestamp is signed too"
+    assert not guard.accept("s", b"{}", "", sign("s", b"{}", ""))

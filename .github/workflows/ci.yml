@@ -49,9 +49,39 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: whatsapp_bridge/package-lock.json
-      - run: npm ci
+      - run: npm ci   # also downloads the Chrome that test/chrome.test.js starts
         working-directory: whatsapp_bridge
-        env:
-          PUPPETEER_SKIP_DOWNLOAD: "1"
       - run: npm test
         working-directory: whatsapp_bridge
+      - run: npm audit --audit-level=high
+        working-directory: whatsapp_bridge
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker build -t jarvis-server .
+      - name: Read text from an image with the OCR inside the image
+        run: |
+          docker run --rm --read-only --tmpfs /tmp -e ANTHROPIC_API_KEY=not-real jarvis-server python -c "
+          from PIL import Image, ImageDraw, ImageFont
+          from tools.documents import _extract_text
+          image = Image.new('RGB', (700, 120), 'white')
+          ImageDraw.Draw(image).text((20, 30), 'Invoice 1042', fill='black', font=ImageFont.load_default(60))
+          image.save('/tmp/scan.png')
+          text = _extract_text('/tmp/scan.png')
+          print(text)
+          assert 'Invoice 1042' in text
+          "
+      - name: Start the server with docker-compose.yml
+        run: |
+          printf 'ANTHROPIC_API_KEY=not-real\nWHATSAPP_ENABLED=true\nWEBHOOK_SECRET=%s\n' "$(openssl rand -hex 32)" > .env
+          sudo chown 1000 data
+          docker compose up -d
+          curl --fail --silent --show-error --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:8000/health
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' --data '{}' http://127.0.0.1:8000/webhook)" = 401
+      - if: always()
+        run: docker compose logs

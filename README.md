@@ -23,7 +23,7 @@ I use the project to study one question: **how do you give a language model real
 | Files | Reads and edits files in folders you allow | Automated tests on temporary folders |
 | Notes and document search | Stores notes; indexes PDF, DOCX, XLSX, text and images (OCR) | Automated tests with fake embeddings; real Tesseract |
 | Browser | Opens public pages, reads, clicks, types | Tried with real Chromium against local test pages |
-| Reminders and alarms | Local, while the program runs | Automated tests |
+| Reminders and alarms | Kept across restarts; announced while any part of Jarvis runs | Automated tests, and a real restart |
 | WhatsApp (experimental) | Answers one-to-one chats through a Node.js bridge | Real bridge and server processes with a fake WhatsApp client |
 | Weather, web search, maps, Gmail, Facebook, Instagram | Call the service's API | Input checks and errors only; not tried with real accounts |
 | Voice | Wake word, PIN, speech to text, text to speech | Failure handling only; no microphone or live speech service |
@@ -82,13 +82,14 @@ Every entry point goes through the same runner, which records who is asking and 
 |---|---|---|
 | Conversations | `data/jarvis.db` (SQLite), one separate thread per terminal conversation, voice loop or WhatsApp chat | `python run_cli.py forget NAME`, `/forget` in the terminal or on WhatsApp |
 | Notes | `data/chroma`; the same note is stored only once | ask Jarvis to delete a note |
+| Alarms and reminders | `data/reminders.db`; removed once announced | ask Jarvis to cancel one |
 | Documents | `data/chroma`, in a separate collection; indexing a file again replaces it | ask Jarvis to remove a document |
 
 Long conversations are summarized once they pass `CONTEXT_TRIGGER_TOKENS`, keeping the last 20 messages. Text that contains an API key is not saved as a note. `python run_cli.py prune --days 30` deletes idle conversations. Nothing is pruned unless you run it.
 
 ## Install
 
-You need Python 3.11 to 3.13. Node.js 22 is only needed for WhatsApp.
+You need Python 3.11 to 3.13. Node.js 22.12 or newer is only needed for WhatsApp.
 
 ```bash
 git clone https://github.com/mirzaasadijaz/JARVIS.git
@@ -193,22 +194,22 @@ ruff check .
 cd whatsapp_bridge && npm ci && npm test    # Node.js
 ```
 
-Last run, 26 December 2026, on Linux:
+Last run, 28 December 2026, on Linux:
 
 | Suite | Result |
 |---|---|
-| Python 3.13 | 231 passed |
-| Python 3.11 | 231 passed |
-| Node.js bridge | 32 passed |
+| Python 3.13 | 244 passed |
+| Python 3.11 | 244 passed |
+| Node.js bridge | 34 passed |
 
-They cover tool routing, input checks, memory and deletion, permissions, provider failures, approval, and failing integrations. [CI](.github/workflows/ci.yml) runs the same commands on every pull request.
+They cover tool routing, input checks, memory and deletion, permissions, provider failures, approval, and failing integrations. [CI](.github/workflows/ci.yml) runs the same commands on every pull request. It also builds the Docker image, reads a test image with its OCR and starts the server.
 
 ## Security
 
 - **Nothing a message or document says can approve an action.** Approval comes only from you, at the computer.
 - Tools without an entry in the permission table are refused, and unknown callers get the fewest rights.
-- File tools stay inside allowed folders and refuse credentials and databases. The browser refuses local and private addresses.
-- The server and bridge listen on this computer only and reject unsigned requests.
+- File tools stay inside allowed folders and refuse credentials and databases. The browser reaches public addresses only, through a small checking proxy.
+- The server and bridge listen on this computer only and reject unsigned, old or repeated requests.
 - Keys, message contents and phone numbers are masked in logs. Uploading traces to LangSmith is off by default.
 
 **Your data leaves your computer** when a feature needs it: messages and tool results go to your AI provider, notes and documents to Voyage AI for embeddings, and audio to Deepgram and ElevenLabs.
@@ -219,10 +220,10 @@ They cover tool routing, input checks, memory and deletion, permissions, provide
 
 - **Not tested live:** AI providers, WhatsApp, microphone and speakers, a real desktop, Gmail, Meta, weather and search accounts.
 - **Prompt injection is reduced, not solved.** A fooled model can still give wrong answers, set reminders or run read-only tools. Approval only helps if you read what you approve.
-- Reminders are kept in memory and are lost when the program stops.
+- Reminders are only announced while some part of Jarvis is running. After a restart, missed ones are reported late.
 - A tool that runs out of time is abandoned, not killed, so it may still finish.
-- The cost cap is an estimate. It leaves out summaries of long conversations, speech and embeddings.
-- `npm audit` reports 17 advisories (12 high, 5 moderate) in the packages whatsapp-web.js depends on. The only offered fix is a breaking downgrade.
+- The cost cap is an estimate. It leaves out speech and embeddings.
+- `npm audit` reports no known advisories, but only because `whatsapp_bridge/package.json` replaces two packages that whatsapp-web.js would bring in with newer ones. A test starts real Chrome with them; a live WhatsApp login has not been tried.
 - One user per installation. There are no accounts and no encryption of `data/`.
 
 ## Research directions
@@ -234,7 +235,7 @@ These are ideas, not features:
 - Compare tool selection across providers on a fixed set of tasks, including Urdu and mixed Urdu and English.
 - Study when people approve without reading, and which prompts prevent it.
 - Replace the unofficial bridge with the WhatsApp Business Platform.
-- Keep reminders across restarts, and run a local model for private conversations.
+- Run a local model for private conversations.
 
 ## Project layout
 

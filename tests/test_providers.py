@@ -166,3 +166,14 @@ def test_email_redaction_follows_gmail_setup(monkeypatch):
     assert not has_pii(), "send_email needs to see the address"
     monkeypatch.setattr(settings, "redact_emails", True)
     assert has_pii()
+
+
+def test_summaries_count_towards_the_daily_cost():
+    from core import cost_tracker
+    from core.middleware import _summary_model
+
+    reply = AIMessage("short", usage_metadata={"input_tokens": 1_000_000, "output_tokens": 0, "total_tokens": 1_000_000})
+    original = ScriptedModel(script=[reply])
+    _summary_model(original).invoke("summarize this")
+    assert cost_tracker.spent_today() == cost_tracker.UNKNOWN_RATE[0]
+    assert not original.callbacks, "the agent's own model must not be counted twice"

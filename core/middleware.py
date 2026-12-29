@@ -34,6 +34,8 @@ from langchain.agents.middleware import (
     ToolRetryMiddleware,
 )
 from langchain.agents.middleware.types import PrivateStateAttr
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 
@@ -190,12 +192,35 @@ class CostMiddleware(AgentMiddleware):
 
     def wrap_model_call(self, request, handler):
         response = handler(request)
-        model = getattr(request.model, "model", None) or getattr(request.model, "model_name", None) or "unknown"
         for message in response.result:
             usage = getattr(message, "usage_metadata", None)
             if usage:
-                cost_tracker.record_usage(str(model), usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+                cost_tracker.record_usage(_model_name(request.model), usage.get("input_tokens", 0), usage.get("output_tokens", 0))
         return response
+
+
+class _SummaryCost(BaseCallbackHandler):
+    """Summaries call the model directly, past CostMiddleware, so their price is recorded here."""
+
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+
+    def on_llm_end(self, response, **kwargs):
+        for generations in response.generations:
+            for generation in generations:
+                usage = getattr(getattr(generation, "message", None), "usage_metadata", None)
+                if usage:
+                    cost_tracker.record_usage(self.model_name, usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+
+
+def _summary_model(model):
+    if not isinstance(model, BaseChatModel):
+        return model
+    return model.model_copy(update={"callbacks": [_SummaryCost(_model_name(model))]})
+
+
+def _model_name(model) -> str:
+    return str(getattr(model, "model", None) or getattr(model, "model_name", None) or "unknown")
 
 
 def is_transient(exc: Exception) -> bool:
@@ -228,7 +253,7 @@ def build_middleware(model, *, fallbacks: tuple = (), policies: Optional[dict[st
     policies = POLICIES if policies is None else policies
     stack: list = [
         PolicyMiddleware(policies),
-        SummarizationMiddleware(model=model, trigger=("tokens", settings.context_trigger_tokens), keep=("messages", 20)),
+        SummarizationMiddleware(model=_summary_model(model), trigger=("tokens", settings.context_trigger_tokens), keep=("messages", 20)),
     ]
     if settings.should_redact_emails:
         stack.append(PIIMiddleware("email", strategy="redact", apply_to_input=True))
